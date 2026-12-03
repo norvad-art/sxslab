@@ -128,7 +128,10 @@ jobs:
 
           $updates = Get-ChildItem "D:\work\updates" -File
           if ($updates.Count -gt 0) {
-            Write-Host "Slipstreaming updates into D:\mount..."
+            Write-Host "Pass 1: Installing Servicing Stack Update (SSU)..."
+            dism.exe /English /ScratchDir:"D:\temp" /Image:"D:\mount" /Add-Package /PackagePath:"D:\work\updates"
+
+            Write-Host "Pass 2: Applying Cumulative Update (LCU)..."
             dism.exe /English /ScratchDir:"D:\temp" /Image:"D:\mount" /Add-Package /PackagePath:"D:\work\updates"
             if ($LASTEXITCODE -ne 0) { throw "Failed to slipstream LCU update." }
           }
