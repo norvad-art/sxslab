@@ -1,0 +1,149 @@
+name: Prepare Base WIM & Scan WinSxS
+
+on:
+  workflow_dispatch:
+    inputs:
+      iso_url:
+        description: 'Base Windows 10 LTSC 2021 ISO URL (direct link, magnet, or .torrent)'
+        required: true
+        type: string
+      lcu_url:
+        description: 'Latest Cumulative Update (.msu/.cab) URL (optional)'
+        required: false
+        default: ''
+        type: string
+      expected_sha256:
+        description: 'Expected SHA-256 of base ISO (leave blank to skip check)'
+        required: false
+        default: 'a0334f31ea7a3e6932b9ad7206608248f0bd40698bfb8fc65f14fc5e4976c160'
+        type: string
+
+jobs:
+  prepare-base:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Disable Defender Real-Time Protection & prepare D:\work
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\", "C:\" -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path "D:\work\updates", "D:\iso_extract", "D:\mount", "D:\temp", "D:\artifact\batches" -Force | Out-Null
+
+      - name: Download and verify base ISO + updates to D:\work
+        shell: pwsh
+        run: |
+          choco install aria2 -y --no-progress | Out-Null
+
+          $isoUrl = "${{ github.event.inputs.iso_url }}".Trim()
+          $isoPath = "D:\work\base.iso"
+          $expectedSha = "${{ github.event.inputs.expected_sha256 }}".Trim().ToLower()
+          $ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+          if ($isoUrl -match "^magnet:\?" -or $isoUrl -match "\.torrent(\?.*)?$") {
+            New-Item -ItemType Directory -Path "D:\work\torrent" -Force | Out-Null
+            aria2c --dir="D:\work\torrent" `
+              --seed-time=0 `
+              --file-allocation=none `
+              --bt-max-peers=100 `
+              --user-agent="$ua" `
+              --summary-interval=15 `
+              "$isoUrl"
+            if ($LASTEXITCODE -ne 0) { throw "Torrent/magnet download failed." }
+
+            $dlIso = Get-ChildItem -Path "D:\work\torrent" -Filter "*.iso" -Recurse | Sort-Object Length -Descending | Select-Object -First 1
+            if (-not $dlIso) { throw "No .iso found in torrent/magnet download." }
+            Move-Item -Path $dlIso.FullName -Destination $isoPath -Force
+            Remove-Item -Path "D:\work\torrent" -Recurse -Force -ErrorAction SilentlyContinue
+          } else {
+            $uri = [System.Uri]$isoUrl
+            aria2c --dir="D:\work" `
+              --out="base.iso" `
+              --file-allocation=none `
+              -x 16 -s 16 -k 1M `
+              --max-tries=5 `
+              --retry-wait=3 `
+              --user-agent="$ua" `
+              --referer="$($uri.Scheme)://$($uri.Host)/" `
+              --summary-interval=15 `
+              "$isoUrl"
+            if ($LASTEXITCODE -ne 0) { throw "ISO download failed." }
+          }
+
+          if ($expectedSha) {
+            Write-Host "Verifying SHA-256 checksum of base.iso..."
+            $actualSha = (Get-FileHash -Path $isoPath -Algorithm SHA256).Hash.ToLower()
+            if ($actualSha -ne $expectedSha) {
+              throw "SHA-256 mismatch! Expected: $expectedSha | Actual: $actualSha"
+            }
+            Write-Host "SHA-256 verified: $actualSha"
+          }
+
+          $lcuUrl = "${{ github.event.inputs.lcu_url }}".Trim()
+          if ($lcuUrl) {
+            $fileName = [System.IO.Path]::GetFileName(([System.Uri]$lcuUrl).LocalPath)
+            if ($fileName -notmatch '\.(msu|cab)$') { $fileName = "lcu_update.msu" }
+            $dest = Join-Path "D:\work\updates" $fileName
+            Write-Host "Downloading $fileName..."
+            curl.exe -L --fail --retry 3 -o "$dest" "$lcuUrl"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $lcuUrl" }
+          }
+
+      - name: Extract ISO & trim install.wim to target index (IoT LTSC)
+        shell: pwsh
+        run: |
+          7z x "D:\work\base.iso" -o"D:\iso_extract" -y | Out-Null
+          Remove-Item "D:\work\base.iso" -Force
+
+          $ogWim = "D:\iso_extract\sources\install.wim"
+          if (-not (Test-Path $ogWim)) { throw "install.wim not found in extracted ISO." }
+
+          $wimInfo = dism.exe /English /Get-WimInfo /WimFile:"$ogWim"
+          $targetIndex = 1
+          if ($wimInfo -match "Index : 2") {
+            $targetIndex = 2
+          }
+
+          Write-Host "Exporting Index $targetIndex to D:\artifact\install.wim..."
+          dism.exe /English /Export-Image /SourceImageFile:"$ogWim" /SourceIndex:$targetIndex /DestinationImageFile:"D:\artifact\install.wim" /Compress:none
+          if ($LASTEXITCODE -ne 0) { throw "Failed to export target index." }
+
+          Remove-Item $ogWim -Force
+          Remove-Item "D:\iso_extract\support", "D:\iso_extract\upgrade", "D:\iso_extract\sources\sxs" -Recurse -Force -ErrorAction SilentlyContinue
+          Move-Item "D:\iso_extract" "D:\artifact\iso_base" -Force
+
+      - name: Slipstream LCU & run ManifestScanner.exe
+        shell: pwsh
+        run: |
+          $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /optimize /platform:x64 /out:ManifestScanner.exe src\ManifestScanner.cs
+          if ($LASTEXITCODE -ne 0) { throw "Failed to compile ManifestScanner.cs" }
+
+          Write-Host "Mounting D:\artifact\install.wim..."
+          dism.exe /English /Mount-Image /ImageFile:"D:\artifact\install.wim" /Index:1 /MountDir:"D:\mount"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim" }
+
+          $updates = Get-ChildItem "D:\work\updates" -File
+          if ($updates.Count -gt 0) {
+            Write-Host "Slipstreaming updates into D:\mount..."
+            dism.exe /English /ScratchDir:"D:\temp" /Image:"D:\mount" /Add-Package /PackagePath:"D:\work\updates"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to slipstream LCU update." }
+          }
+
+          Write-Host "Scanning WinSxS manifests and generating 6 candidate batches..."
+          .\ManifestScanner.exe "D:\mount" "D:\artifact\batches" 6
+          if ($LASTEXITCODE -ne 0) { throw "ManifestScanner.exe failed." }
+
+          Write-Host "Unmounting and committing D:\mount..."
+          dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
+          if ($LASTEXITCODE -ne 0) { throw "Failed to unmount install.wim" }
+
+      - name: Upload cached LCU-patched WIM & WinSxS batches
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-ltsc-base
+          path: D:\artifact\**
+          retention-days: 7
