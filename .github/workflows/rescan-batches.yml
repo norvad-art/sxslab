@@ -1,0 +1,55 @@
+name: Rescan WinSxS Batches (Fast)
+
+on:
+  workflow_dispatch:
+    inputs:
+      prepare_run_id:
+        description: 'Run ID of completed Prepare Base WIM & Scan WinSxS'
+        required: true
+        type: string
+
+jobs:
+  rescan:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download prepared-ltsc-base artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-ltsc-base
+          path: D:\artifact
+          run-id: ${{ github.event.inputs.prepare_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mount WIM read-only & generate 6 WinSxS batches
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "D:\mount", "D:\batches" -Force | Out-Null
+
+          $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /optimize /platform:x64 /out:ManifestScanner.exe src\ManifestScanner.cs
+          if ($LASTEXITCODE -ne 0) { throw "Failed to compile ManifestScanner.cs" }
+
+          dism.exe /English /Mount-Image /ImageFile:"D:\artifact\iso\sources\install.wim" /Index:1 /MountDir:"D:\mount" /ReadOnly
+          if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim" }
+
+          try {
+            .\ManifestScanner.exe "D:\mount" "D:\batches" 6
+            if ($LASTEXITCODE -ne 0) { throw "ManifestScanner.exe failed" }
+          }
+          finally {
+            dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Discard | Out-Null
+          }
+
+          $files = Get-ChildItem "D:\batches\batch_*.txt"
+          if ($files.Count -eq 0) { throw "No batch files were generated." }
+          $files | Select-Object Name, Length
+
+      - name: Upload scanned-winsxs-batches artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scanned-winsxs-batches
+          path: D:\batches\batch_*.txt
+          retention-days: 14
