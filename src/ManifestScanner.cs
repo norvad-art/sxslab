@@ -101,7 +101,9 @@ namespace ManifestScanner
 
             string mountDir = Path.GetFullPath(args[0].TrimEnd('\\', '/'));
             string outDir = Path.GetFullPath(args[1]);
-            int batchCount = args.Length >= 3 && int.TryParse(args[2], out int b) && b > 0 ? b : 6;
+            int count = 6;
+            int batchCount = (args.Length >= 3 && int.TryParse(args[2], out count)) ? count : 6;
+
 
             string manifestsDir = Path.Combine(mountDir, @"Windows\WinSxS\Manifests");
             if (!Directory.Exists(manifestsDir))
