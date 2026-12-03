@@ -2,42 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 
 namespace WinSxSTools
 {
     class ManifestScanner
     {
-        [StructLayout(LayoutKind.Sequential)]
-        struct DELTA_INPUT
-        {
-            public IntPtr lpStart;
-            public UIntPtr uSize;
-            [MarshalAs(UnmanagedType.Bool)]
-            public bool Editable;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct DELTA_OUTPUT
-        {
-            public IntPtr lpStart;
-            public UIntPtr uSize;
-        }
-
-        [DllImport("msdelta.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool ApplyDeltaB(
-            long ApplyFlags,
-            DELTA_INPUT Source,
-            DELTA_INPUT Delta,
-            out DELTA_OUTPUT Target);
-
-        [DllImport("msdelta.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool DeltaFree(IntPtr lpMemory);
-
         static readonly string[] CorePrefixes = new[]
         {
             "microsoft-windows-core", "microsoft-windows-kernel", "microsoft-windows-ntoskrnl",
@@ -78,48 +48,8 @@ namespace WinSxSTools
             "offlinefiles", "csc", "synccenter", "fax", "scan", "print-3d", "xps",
             "mediaplayer", "wmp", "dvd", "silverlight", "ie-", "internetexplorer",
             "edge", "webview", "smartscreen", "defender", "sense", "mdm", "dmwappush",
-            "assignedaccess", "kiosk", "retaildemo", " Parental", "family", "child"
+            "assignedaccess", "kiosk", "retaildemo", "parental", "family", "child"
         };
-
-        static string ReadManifestText(string filePath)
-        {
-            byte[] raw = File.ReadAllBytes(filePath);
-            if (raw.Length < 4) return string.Empty;
-
-            // Check for DCS\x01 (raw MSDelta) or DCD\x01 (diff MSDelta)
-            if (raw[0] == 0x44 && raw[1] == 0x43 && (raw[2] == 0x53 || raw[2] == 0x44) && raw[3] == 0x01)
-            {
-                IntPtr deltaPtr = Marshal.AllocHGlobal(raw.Length);
-                try
-                {
-                    Marshal.Copy(raw, 0, deltaPtr, raw.Length);
-                    DELTA_INPUT src = new DELTA_INPUT { lpStart = IntPtr.Zero, uSize = UIntPtr.Zero, Editable = false };
-                    DELTA_INPUT delta = new DELTA_INPUT { lpStart = deltaPtr, uSize = (UIntPtr)raw.Length, Editable = false };
-                    DELTA_OUTPUT target;
-
-                    if (ApplyDeltaB(0, src, delta, out target))
-                    {
-                        try
-                        {
-                            int outLen = (int)target.uSize;
-                            byte[] outBytes = new byte[outLen];
-                            Marshal.Copy(target.lpStart, outBytes, 0, outLen);
-                            return Encoding.UTF8.GetString(outBytes);
-                        }
-                        finally
-                        {
-                            DeltaFree(target.lpStart);
-                        }
-                    }
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(deltaPtr);
-                }
-            }
-
-            return Encoding.UTF8.GetString(raw);
-        }
 
         static void Main(string[] args)
         {
@@ -147,33 +77,33 @@ namespace WinSxSTools
             Console.WriteLine("[INFO] Total manifest files found: " + files.Length);
 
             var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var nameRegex = new Regex(@"\x3CassemblyIdentity[^\x3E]*\bname\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase);
             int parsedCount = 0;
 
             foreach (string file in files)
             {
-                string xml = ReadManifestText(file);
-                if (string.IsNullOrEmpty(xml) || xml.IndexOf("<assembly", StringComparison.OrdinalIgnoreCase) < 0)
-                    continue;
+                string fileName = Path.GetFileNameWithoutExtension(file);
+                // Format: <arch>_<name>_<token>_<version>_<lang>_<hash>
+                string[] parts = fileName.Split('_');
+                if (parts.Length < 6) continue;
+
+                // Rejoin middle parts in case the assembly name itself contains underscores
+                string asmName = string.Join("_", parts, 1, parts.Length - 5);
+                if (string.IsNullOrEmpty(asmName)) continue;
 
                 parsedCount++;
-                Match m = nameRegex.Match(xml);
-                if (!m.Success) continue;
-
-                string asmName = m.Groups[1].Value.Trim();
                 string lower = asmName.ToLowerInvariant();
 
                 if (lower.EndsWith(".resources") || lower.EndsWith(".mui")) continue;
                 if (CorePrefixes.Any(p => lower.StartsWith(p))) continue;
 
-                bool isCandidate = TargetKeywords.Any(k => lower.Contains(k.Trim().ToLowerInvariant()));
+                bool isCandidate = TargetKeywords.Any(k => lower.Contains(k));
                 if (isCandidate)
                 {
                     candidates.Add(asmName);
                 }
             }
 
-            Console.WriteLine("[INFO] Successfully parsed XML manifests: " + parsedCount);
+            Console.WriteLine("[INFO] Successfully parsed manifest names: " + parsedCount);
             var sorted = candidates.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
             Console.WriteLine("[INFO] Filtered non-core candidate assembly groups: " + sorted.Count);
 
