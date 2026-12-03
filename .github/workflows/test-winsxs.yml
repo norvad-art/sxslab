@@ -113,11 +113,10 @@ jobs:
             "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
             "-drive", "file=$vhdxPath,if=ide,format=vhdx",
             "-cdrom", "D:\test.iso",
-            "-boot", "order=dc",
+            "-boot", "order=cd",
             "-netdev", "user,id=net0",
             "-device", "e1000,netdev=net0",
             "-display", "none",
-            "-no-reboot"
           )
 
           $proc = Start-Process -FilePath "$qemuSys" -ArgumentList $qemuArgs -PassThru
@@ -135,24 +134,9 @@ jobs:
           $logOut = "D:\audit_batch_${{ matrix.batch }}.log"
 
           if (Test-Path $vhdxPath) {
-            $disk = Mount-VHD -Path $vhdxPath -PassThru -ErrorAction SilentlyContinue
-            if ($disk) {
-              Start-Sleep -Seconds 2
-              $partitions = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' -or $_.DriveLetter }
-              foreach ($part in $partitions) {
-                if (-not $part.DriveLetter) {
-                  $part | Add-PartitionAccessPath -AssignDriveLetter -ErrorAction SilentlyContinue
-                  $part = Get-Partition -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber
-                }
-                if ($part.DriveLetter) {
-                  $candidate = "$($part.DriveLetter):\audit_result.log"
-                  if (Test-Path $candidate) {
-                    Copy-Item -Path $candidate -Destination $logOut -Force
-                    break
-                  }
-                }
-              }
-              Dismount-VHD -Path $vhdxPath -ErrorAction SilentlyContinue
+            & "C:\Program Files\7-Zip\7z.exe" e "$vhdxPath" "audit_result.log" -o"D:\vm" -r -y | Out-Null
+            if (Test-Path "D:\vm\audit_result.log") {
+              Move-Item -Path "D:\vm\audit_result.log" -Destination $logOut -Force
             }
           }
 
