@@ -108,12 +108,12 @@ jobs:
           }
 
           Write-Host "Exporting Index $targetIndex to D:\artifact\install.wim..."
-          dism.exe /English /Export-Image /SourceImageFile:"$ogWim" /SourceIndex:$targetIndex /DestinationImageFile:"D:\artifact\install.wim" /Compress:none
+          dism.exe /English /Export-Image /SourceImageFile:"$ogWim" /SourceIndex:$targetIndex /DestinationImageFile:"D:\artifact\install.wim" /Compress:fast
           if ($LASTEXITCODE -ne 0) { throw "Failed to export target index." }
 
           Remove-Item $ogWim -Force
           Remove-Item "D:\iso_extract\support", "D:\iso_extract\upgrade", "D:\iso_extract\sources\sxs" -Recurse -Force -ErrorAction SilentlyContinue
-          Move-Item "D:\iso_extract" "D:\artifact\iso_base" -Force
+          Move-Item "D:\iso_extract" "D:\artifact\iso" -Force
 
       - name: Slipstream LCU & run ManifestScanner.exe
         shell: pwsh
@@ -143,6 +143,8 @@ jobs:
           Write-Host "Unmounting and committing D:\mount..."
           dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
           if ($LASTEXITCODE -ne 0) { throw "Failed to unmount install.wim" }
+
+          Move-Item -Path "D:\artifact\install.wim" -Destination "D:\artifact\iso\sources\install.wim" -Force
 
       - name: Upload cached LCU-patched WIM & WinSxS batches
         uses: actions/upload-artifact@v4
