@@ -1,0 +1,144 @@
+name: Test WinSxS Batches
+
+on:
+  workflow_dispatch:
+    inputs:
+      batches:
+        description: 'Comma-separated batch numbers to test (e.g., 1,2,3,4,5,6)'
+        required: true
+        default: '1,2,3,4,5,6'
+
+jobs:
+  setup-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        run: |
+          BATCHES=$(echo "${{ github.event.inputs.batches }}" | tr -d ' ' | jq -R 'split(",")')
+          echo "matrix={"batch":$BATCHES}" >> $GITHUB_OUTPUT
+
+  test-batch:
+    needs: setup-matrix
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.setup-matrix.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Disable Windows Defender Real-Time Protection
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\" -ErrorAction SilentlyContinue
+
+      - name: Download prepared-ltsc-base artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: prepared-ltsc-base
+          path: D:\artifact
+
+      - name: Compile WinSxSStripper.exe
+        shell: cmd
+        run: |
+          "%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /optimize /platform:x64 /out:D:\WinSxSStripper.exe src\WinSxSStripper.cs
+
+      - name: Strip WinSxS Batch ${{ matrix.batch }} & Inject Audit Script
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "D:\mount", "D:\temp" -Force | Out-Null
+          $wim = "D:\artifact\iso\sources\install.wim"
+          $batchFile = "D:\artifact\batches\batch_${{ matrix.batch }}.txt"
+
+          if (-not (Test-Path $batchFile)) {
+            throw "Batch file not found: $batchFile"
+          }
+
+          dism.exe /English /Mount-Image /ImageFile:"$wim" /Index:1 /MountDir:"D:\mount"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to mount WIM." }
+
+          try {
+            & "D:\WinSxSStripper.exe" "D:\mount" "$batchFile"
+            if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed." }
+
+            $setupScripts = "D:\mount\Windows\Setup\Scripts"
+            New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
+            Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
+          } finally {
+            dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
+            if ($LASTEXITCODE -ne 0) { throw "Failed to unmount/commit WIM." }
+          }
+
+      - name: Build Minimal Test ISO via Windows ADK oscdimg
+        shell: pwsh
+        run: |
+          Copy-Item -Path "config\test_autounattend.xml" -Destination "D:\artifact\iso\autounattend.xml" -Force
+          $oscdimg = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits" -Filter "oscdimg.exe" -Recurse -ErrorAction SilentlyContinue |
+                     Where-Object { $_.FullName -match "amd64" } |
+                     Select-Object -First 1 -ExpandProperty FullName
+          if (-not $oscdimg) { throw "oscdimg.exe not found on runner." }
+
+          & "$oscdimg" -m -o -u2 -udfver102 `
+            -bootdata:2#p0,e,b"D:\artifact\iso\boot\etfsboot.com"#pEF,e,b"D:\artifact\iso\efi\microsoft\boot\efisys.bin" `
+            "D:\artifact\iso" "D:\test.iso"
+          if ($LASTEXITCODE -ne 0) { throw "oscdimg failed." }
+
+      - name: Install QEMU & Run Headless VM Audit
+        shell: pwsh
+        run: |
+          choco install qemu -y --no-progress | Out-Null
+          $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
+          $ovmf = "C:\Program Files\qemu\share\edk2-x86_64-code.fd"
+
+          # Create 40GB dynamic VHDX to satisfy expected = 30GB disk check
+          $vhdx = "D:\vm_disk.vhdx"
+          New-VHD -Path $vhdx -SizeBytes 40GB -Dynamic | Out-Null
+
+          $qemuArgs = @(
+            "-machine", "q35,accel=whpx:tcg",
+            "-cpu", "host",
+            "-smp", "4",
+            "-m", "4096",
+            "-bios", "$ovmf",
+            "-drive", "file=$vhdx,if=ide,format=vhdx",
+            "-cdrom", "D:\test.iso",
+            "-boot", "d",
+            "-netdev", "user,id=net0",
+            "-device", "e1000,netdev=net0",
+            "-display", "none",
+            "-no-reboot"
+          )
+
+          Write-Host "Starting QEMU VM for Batch ${{ matrix.batch }}..."
+          $proc = Start-Process -FilePath $qemu -ArgumentList $qemuArgs -PassThru
+          if (-not $proc.WaitForExit(1800000)) {
+            $proc.Kill()
+            throw "VM timed out after 30 minutes."
+          }
+
+          # Mount VHDX and extract C:\audit_result.log
+          $disk = Mount-VHD -Path $vhdx -Passthru
+          Start-Sleep -Seconds 3
+          $vol = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.DriveLetter } | Sort-Object Size -Descending | Select-Object -First 1
+          $logSrc = "$($vol.DriveLetter):\audit_result.log"
+          $logDest = "D:\audit_batch_${{ matrix.batch }}.log"
+
+          if (Test-Path $logSrc) {
+            Copy-Item -Path $logSrc -Destination $logDest -Force
+            Get-Content $logDest
+          } else {
+            "OVERALL VERDICT: FAIL (audit_result.log not found - VM failed to boot or complete setup)" | Out-File $logDest
+          }
+
+          Dismount-VHD -Path $vhdx
+
+      - name: Upload Batch ${{ matrix.batch }} Audit Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: winsxs-audit-batch-${{ matrix.batch }}
+          path: D:\audit_batch_${{ matrix.batch }}.log
