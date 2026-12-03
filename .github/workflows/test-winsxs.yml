@@ -5,9 +5,10 @@ on:
   workflow_run:
     workflows: ["Prepare Base WIM & Scan WinSxS"]
     types: [completed]
-
+    
 jobs:
   test-batch:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -116,7 +117,7 @@ jobs:
             "-boot", "order=cd",
             "-netdev", "user,id=net0",
             "-device", "e1000,netdev=net0",
-            "-display", "none",
+            "-display", "none"
           )
 
           $proc = Start-Process -FilePath "$qemuSys" -ArgumentList $qemuArgs -PassThru
