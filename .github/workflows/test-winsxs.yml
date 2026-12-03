@@ -2,6 +2,12 @@ name: Test WinSxS Batches
 
 on:
   workflow_dispatch:
+    inputs:
+      prepare_run_id:
+        description: 'Run ID of Prepare Base WIM & Scan WinSxS (for manual runs)'
+        required: false
+        default: ''
+        type: string
   workflow_run:
     workflows: ["Prepare Base WIM & Scan WinSxS"]
     types: [completed]
