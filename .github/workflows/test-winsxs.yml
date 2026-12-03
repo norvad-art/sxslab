@@ -2,6 +2,9 @@ name: Test WinSxS Batches
 
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: ["Prepare Base WIM & Scan WinSxS"]
+    types: [completed]
 
 jobs:
   test-batch:
