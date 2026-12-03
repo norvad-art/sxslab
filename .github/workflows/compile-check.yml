@@ -1,0 +1,28 @@
+name: Compile Check (C# 5 / .NET 4.x)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile ManifestScanner.cs and WinSxSStripper.cs
+        shell: pwsh
+        run: |
+          $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          New-Item -ItemType Directory -Path "build" -Force | Out-Null
+
+          Write-Host "Compiling src\ManifestScanner.cs..."
+          & $csc /nologo /optimize /platform:x64 /out:build\ManifestScanner.exe src\ManifestScanner.cs
+          if ($LASTEXITCODE -ne 0) { throw "Failed to compile ManifestScanner.cs" }
+
+          Write-Host "Compiling src\WinSxSStripper.cs..."
+          & $csc /nologo /optimize /platform:x64 /out:build\WinSxSStripper.exe src\WinSxSStripper.cs
+          if ($LASTEXITCODE -ne 0) { throw "Failed to compile WinSxSStripper.cs" }
+
+          Write-Host "Both binaries compiled cleanly!"
+          Get-ChildItem build\*.exe | Select-Object Name, Length
