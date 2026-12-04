@@ -99,7 +99,7 @@ jobs:
 
           if (-not $oscdimg) { throw "oscdimg.exe could not be located." }
 
-          & "$oscdimg" -m -o -u2 -udfver102 -bootdata:2#p0,e,b"D:\iso\boot\etfsboot.com"#pEF,e,b"D:\iso\efi\microsoft\boot\efisys.bin" "D:\iso" "D:\test.iso"
+          & "$oscdimg" -m -o -u2 -udfver102 '-bootdata:2#p0,e,bD:\iso\boot\etfsboot.com#pEF,e,bD:\iso\efi\microsoft\boot\efisys.bin' "D:\iso" "D:\test.iso"
           if ($LASTEXITCODE -ne 0) { throw "oscdimg.exe failed to build test.iso" }
 
       - name: Install QEMU & boot headless VM for audit
