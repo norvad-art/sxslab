@@ -75,8 +75,10 @@ jobs:
             Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
           }
           finally {
-            dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
-            if ($LASTEXITCODE -ne 0) { throw "Failed to commit and unmount install.wim" }
+            dism.exe /English /Export-Image /SourceImageFile:"$wimPath" /SourceIndex:1 /DestinationImageFile:"D:\iso\sources\install_trimmed.wim" /Compress:fast
+            if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim" }
+            Move-Item -Path "D:\iso\sources\install_trimmed.wim" -Destination "$wimPath" -Force
+
           }
 
       - name: Build minimal test ISO
@@ -171,3 +173,23 @@ jobs:
           name: audit-batch-${{ matrix.batch }}
           path: /tmp/audit_batch_${{ matrix.batch }}.log
           retention-days: 14
+
+      - name: Delete temporary test ISO artifact
+        if: always()
+        uses: actions/github-script@v7
+        with:
+           script: |
+             const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
+               owner: context.repo.owner,
+               repo: context.repo.repo,
+               run_id: context.runId,
+             });
+             const target = artifacts.data.artifacts.find(a => a.name === 'test-iso-batch-${{ matrix.batch }}');
+             if (target) {
+               await github.rest.actions.deleteArtifact({
+                 owner: context.repo.owner,
+                 repo: context.repo.repo,
+                 artifact_id: target.id,
+               });
+               console.log(`Deleted ${target.name}`);
+             }
