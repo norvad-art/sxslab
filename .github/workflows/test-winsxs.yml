@@ -11,10 +11,9 @@ on:
         description: 'Run ID of completed Rescan WinSxS Batches (Fast)'
         required: true
         type: string
-    
+
 jobs:
-  test-batch:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+  build-test-iso:
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -36,9 +35,9 @@ jobs:
         with:
           name: prepared-ltsc-base
           path: D:\artifact
-          run-id: ${{ github.event.workflow_run.id || github.event.inputs.prepare_run_id }}
+          run-id: ${{ github.event.inputs.prepare_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          
+
       - name: Download scanned-winsxs-batches artifact
         uses: actions/download-artifact@v4
         with:
@@ -50,7 +49,7 @@ jobs:
       - name: Prepare workspace & compile WinSxSStripper
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path "D:\iso", "D:\mount", "D:\temp", "D:\vm" -Force | Out-Null
+          New-Item -ItemType Directory -Path "D:\iso", "D:\mount" -Force | Out-Null
           Copy-Item -Path "D:\artifact\iso\*" -Destination "D:\iso" -Recurse -Force
 
           $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
@@ -62,10 +61,7 @@ jobs:
         run: |
           $wimPath = "D:\iso\sources\install.wim"
           $batchFile = "D:\artifact\batches\batch_${{ matrix.batch }}.txt"
-
-          if (-not (Test-Path $batchFile)) {
-            throw "Batch file not found: $batchFile"
-          }
+          if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
 
           dism.exe /English /Mount-Image /ImageFile:"$wimPath" /Index:1 /MountDir:"D:\mount"
           if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim" }
@@ -90,84 +86,88 @@ jobs:
 
           $oscdimg = Resolve-Path "scripts\oscdimg.exe" -ErrorAction SilentlyContinue
           if (-not $oscdimg) {
-            Write-Host "scripts\oscdimg.exe not found, installing via Chocolatey..."
             choco install windows-adk-oscdimg -y --no-progress | Out-Null
             $oscdimg = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Filter "oscdimg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
           } else {
             $oscdimg = $oscdimg.Path
           }
 
-          if (-not $oscdimg) { throw "oscdimg.exe could not be located." }
+          $efiBoot = if (Test-Path "D:\iso\efi\microsoft\boot\efisys_noprompt.bin") {
+            "D:\iso\efi\microsoft\boot\efisys_noprompt.bin"
+          } else {
+            "D:\iso\efi\microsoft\boot\efisys.bin"
+          }
 
-          & "$oscdimg" -m -o -u2 -udfver102 '-bootdata:2#p0,e,bD:\iso\boot\etfsboot.com#pEF,e,bD:\iso\efi\microsoft\boot\efisys.bin' "D:\iso" "D:\test.iso"
+          & "$oscdimg" -m -o -u2 -udfver102 "-bootdata:2#p0,e,bD:\iso\boot\etfsboot.com#pEF,e,b$efiBoot" "D:\iso" "D:\test.iso"
           if ($LASTEXITCODE -ne 0) { throw "oscdimg.exe failed to build test.iso" }
 
-      - name: Install QEMU & boot headless VM for audit
-        shell: pwsh
+      - name: Upload test ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-iso-batch-${{ matrix.batch }}
+          path: D:\test.iso
+          retention-days: 1
+
+  boot-and-audit:
+    needs: build-test-iso
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: [1, 2, 3, 4, 5, 6]
+
+    steps:
+      - name: Download test ISO artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: test-iso-batch-${{ matrix.batch }}
+          path: /tmp/iso
+
+      - name: Install QEMU, OVMF, & 7-Zip
         run: |
-          choco install qemu -y --no-progress | Out-Null
-          $qemuDir = "C:\Program Files\qemu"
-          $qemuImg = Join-Path $qemuDir "qemu-img.exe"
-          $qemuSys = Join-Path $qemuDir "qemu-system-x86_64.exe"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf p7zip-full
+          sudo chmod 666 /dev/kvm
 
-          # Create 40 GB dynamic VHDX (satisfies expected = 30 minimum disk size in test_autounattend.xml)
-          $vhdxPath = "D:\vm\disk.vhdx"
-          & "$qemuImg" create -f vhdx "$vhdxPath" 40G
-          if ($LASTEXITCODE -ne 0) { throw "Failed to create dynamic VHDX" }
+      - name: Boot headless KVM VM for Batch ${{ matrix.batch }}
+        run: |
+          mkdir -p /tmp/vm
+          qemu-img create -f vhdx /tmp/vm/disk.vhdx 40G
 
-          # Locate OVMF UEFI firmware bundled with QEMU
-          $ovmf = Get-ChildItem $qemuDir -Filter "edk2-x86_64-code.fd" -Recurse | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $ovmf) {
-            throw "UEFI firmware (edk2-x86_64-code.fd) not found in QEMU directory."
-          }
+          OVMF_CODE=$(find /usr/share/OVMF /usr/share/edk2 -name "OVMF_CODE*.fd" | head -n 1)
+          echo "Using OVMF: $OVMF_CODE"
 
-          Write-Host "Booting VM for Batch ${{ matrix.batch }} (timeout: 25 mins)..."
-          $qemuArgs = @(
-            "-machine", "q35,accel=whpx:tcg",
-            "-cpu", "max",
-            "-smp", "4",
-            "-m", "4096",
-            "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
-            "-drive", "file=$vhdxPath,if=ide,format=vhdx",
-            "-cdrom", "D:\test.iso",
-            "-boot", "order=cd",
-            "-netdev", "user,id=net0",
-            "-device", "e1000,netdev=net0",
-            "-display", "none"
-          )
-
-          $proc = Start-Process -FilePath "$qemuSys" -ArgumentList $qemuArgs -PassThru
-          $exited = $proc.WaitForExit(1500000) # 25 minutes max
-          if (-not $exited) {
-            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            Write-Warning "VM timed out after 25 minutes (possible boot/setup hang on Batch ${{ matrix.batch }})."
-          }
+          timeout 25m qemu-system-x86_64 \
+            -enable-kvm \
+            -machine q35 \
+            -cpu host \
+            -smp 4 \
+            -m 6144 \
+            -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+            -drive file=/tmp/vm/disk.vhdx,if=ide,format=vhdx,cache=unsafe \
+            -cdrom /tmp/iso/test.iso \
+            -boot order=cd \
+            -netdev user,id=net0 \
+            -device e1000,netdev=net0 \
+            -display none || echo "VM exited or timed out for Batch ${{ matrix.batch }}"
 
       - name: Extract audit_result.log from VM disk
         if: always()
-        shell: pwsh
         run: |
-          $vhdxPath = "D:\vm\disk.vhdx"
-          $logOut = "D:\audit_batch_${{ matrix.batch }}.log"
+          7z e /tmp/vm/disk.vhdx "audit_result.log" -o/tmp/vm -r -y || true
+          if [ -f /tmp/vm/audit_result.log ]; then
+            mv /tmp/vm/audit_result.log /tmp/audit_batch_${{ matrix.batch }}.log
+          else
+            printf "OVERALL VERDICT: FAIL\r\nReason: VM did not complete setup or audit_result.log was not created (Batch ${{ matrix.batch }}).\r\n" > /tmp/audit_batch_${{ matrix.batch }}.log
+          fi
 
-          if (Test-Path $vhdxPath) {
-            & "C:\Program Files\7-Zip\7z.exe" e "$vhdxPath" "audit_result.log" -o"D:\vm" -r -y | Out-Null
-            if (Test-Path "D:\vm\audit_result.log") {
-              Move-Item -Path "D:\vm\audit_result.log" -Destination $logOut -Force
-            }
-          }
-
-          if (-not (Test-Path $logOut)) {
-            "OVERALL VERDICT: FAIL`r`nReason: VM did not complete setup or audit_result.log was not created (likely boot/OOBE failure caused by Batch ${{ matrix.batch }})." | Set-Content -Path $logOut
-          }
-
-          Write-Host "=== Audit Summary for Batch ${{ matrix.batch }} ==="
-          Get-Content $logOut
+          echo "=== Audit Summary for Batch ${{ matrix.batch }} ==="
+          cat /tmp/audit_batch_${{ matrix.batch }}.log
 
       - name: Upload audit log artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: audit-batch-${{ matrix.batch }}
-          path: D:\audit_batch_${{ matrix.batch }}.log
+          path: /tmp/audit_batch_${{ matrix.batch }}.log
           retention-days: 14
