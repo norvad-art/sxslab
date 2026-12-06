@@ -30,7 +30,7 @@ jobs:
           Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
           Add-MpPreference -ExclusionPath "D:\", "$env:GITHUB_WORKSPACE" -ErrorAction SilentlyContinue
 
-      - name: Download prepared-ltsc-base install.wim
+      - name: Download install.wim from prepared-ltsc-base artifact
         uses: actions/download-artifact@v4
         with:
           name: prepared-ltsc-base
@@ -147,6 +147,7 @@ jobs:
 
           xorriso -as mkisofs \
             -iso-level 3 \
+            -udf \
             -full-iso9660-filenames \
             -volid "WIN_LTSC_TEST" \
             -eltorito-boot boot/etfsboot.com \
@@ -164,7 +165,7 @@ jobs:
           mkdir -p /tmp/vm
           qemu-img create -f vhdx /tmp/vm/disk.vhdx 40G
 
-          OVMF_CODE=$(find /usr/share/OVMF /usr/share/edk2 -name "OVMF_CODE*.fd" | head -n 1)
+          OVMF_CODE=$(find /usr/share/OVMF /usr/share/edk2 -name "OVMF_CODE*.fd" 2>/dev/null | head -n 1)
           echo "Using OVMF: $OVMF_CODE"
 
           timeout 25m qemu-system-x86_64 \
