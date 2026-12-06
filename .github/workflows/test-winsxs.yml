@@ -93,7 +93,7 @@ jobs:
         shell: pwsh
         run: |
           choco install xdelta3 -y --no-progress | Out-Null
-          xdelta3 -e -s "D:\artifact\iso\sources\install.wim" "D:\work\install_trimmed.wim" "D:\batch_${{ matrix.batch }}.vcdiff"
+          xdelta3 -e -B 1073741824 -s "D:\artifact\iso\sources\install.wim" "D:\work\install_trimmed.wim" "D:\batch_${{ matrix.batch }}.vcdiff"
           if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch" }
           Get-Item "D:\batch_${{ matrix.batch }}.vcdiff" | Select-Object Name, Length
 
@@ -138,7 +138,7 @@ jobs:
 
       - name: Reconstruct stripped install.wim & build bootable ISO
         run: |
-          xdelta3 -d -s /tmp/artifact/iso/sources/install.wim /tmp/diff/batch_${{ matrix.batch }}.vcdiff /tmp/install_trimmed.wim
+          xdelta3 -d -B 1073741824 -s /tmp/artifact/iso/sources/install.wim /tmp/diff/batch_${{ matrix.batch }}.vcdiff /tmp/install_trimmed.wim
           mv -f /tmp/install_trimmed.wim /tmp/artifact/iso/sources/install.wim
           cp config/test_autounattend.xml /tmp/artifact/iso/autounattend.xml
 
