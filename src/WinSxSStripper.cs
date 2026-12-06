@@ -9,7 +9,6 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
-using System.Security.AccessControl;
 using Microsoft.Win32;
 
 namespace WinSxSStripper
@@ -293,7 +292,7 @@ namespace WinSxSStripper
 
                 var rootSec = new DirectorySecurity();
                 rootSec.SetOwner(AdminSid);
-                rootSec.AddAccessRule(new DirectoryAccessRule(AdminSid, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                rootSec.AddAccessRule(new FileSystemAccessRule(AdminSid, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
                 Directory.SetAccessControl(path, rootSec);
 
                 foreach (string subDir in Directory.GetDirectories(path, "*", SearchOption.AllDirectories))
@@ -302,7 +301,7 @@ namespace WinSxSStripper
                     {
                         var subSec = new DirectorySecurity();
                         subSec.SetOwner(AdminSid);
-                        subSec.AddAccessRule(new DirectoryAccessRule(AdminSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                        subSec.AddAccessRule(new FileSystemAccessRule(AdminSid, FileSystemRights.FullControl, AccessControlType.Allow));
                         Directory.SetAccessControl(subDir, subSec);
                     }
                     catch { }
