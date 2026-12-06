@@ -63,7 +63,11 @@ namespace WinSxSStripper
         }
 
         static readonly IntPtr HKEY_LOCAL_MACHINE = new IntPtr(unchecked((int)0x80000002));
+        static readonly SecurityIdentifier AdminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
         const string COMP_HIVE_NAME = "WIM_COMPONENTS";
+
+        static int deletedFilesCount = 0;
+        static int deletedDirsCount = 0;
 
         static int Main(string[] args)
         {
@@ -99,6 +103,7 @@ namespace WinSxSStripper
             EnablePrivilege("SeBackupPrivilege");
             EnablePrivilege("SeRestorePrivilege");
             EnablePrivilege("SeTakeOwnershipPrivilege");
+            EnablePrivilege("SeSecurityPrivilege");
 
             var matchedManifestIds = new List<string>();
             var filesToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -136,13 +141,13 @@ namespace WinSxSStripper
                 }
             }
 
-            Console.WriteLine(string.Format("[INFO] Matched {0} WinSxS assembly instances ({1} files, {2} folders).",
+            Console.WriteLine(string.Format("[INFO] Matched {0} WinSxS assembly instances ({1} target files, {2} target folders).",
                 matchedManifestIds.Count, filesToDelete.Count, dirsToDelete.Count));
 
             if (matchedManifestIds.Count == 0)
                 return 0;
 
-            // 1. Delete hardlinked payload files and WinSxS directories
+            // 1. Take ownership from TrustedInstaller & delete hardlinked payload files + WinSxS directories
             foreach (string file in filesToDelete)
             {
                 ForceDeleteFile(file);
@@ -151,6 +156,9 @@ namespace WinSxSStripper
             {
                 ForceDeleteDirectory(dir);
             }
+
+            Console.WriteLine(string.Format("[INFO] Deleted {0} files and {1} directories from mounted image.",
+                deletedFilesCount, deletedDirsCount));
 
             // 2. Clean matching entries from offline COMPONENTS hive (DerivedData\Components & Winners)
             RegUnLoadKey(HKEY_LOCAL_MACHINE, COMP_HIVE_NAME);
@@ -163,10 +171,8 @@ namespace WinSxSStripper
 
             try
             {
-                var adminSid = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-
-                CleanComponentsSubTree(COMP_HIVE_NAME + @"\DerivedData\Components", matchedManifestIds, adminSid);
-                CleanWinnersSubTree(COMP_HIVE_NAME + @"\Winners", targetNames, adminSid);
+                CleanComponentsSubTree(COMP_HIVE_NAME + @"\DerivedData\Components", matchedManifestIds, AdminSid);
+                CleanWinnersSubTree(COMP_HIVE_NAME + @"\Winners", targetNames, AdminSid);
             }
             finally
             {
@@ -262,10 +268,20 @@ namespace WinSxSStripper
             try
             {
                 if (!File.Exists(path)) return;
+
+                var fs = new FileSecurity();
+                fs.SetOwner(AdminSid);
+                fs.AddAccessRule(new FileSystemAccessRule(AdminSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                File.SetAccessControl(path, fs);
+
                 File.SetAttributes(path, FileAttributes.Normal);
                 File.Delete(path);
+                deletedFilesCount++;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[WARN] Failed to delete file " + path + ": " + ex.Message);
+            }
         }
 
         static void ForceDeleteDirectory(string path)
@@ -273,13 +289,36 @@ namespace WinSxSStripper
             try
             {
                 if (!Directory.Exists(path)) return;
+
+                var rootSec = new DirectorySecurity();
+                rootSec.SetOwner(AdminSid);
+                rootSec.AddAccessRule(new DirectoryAccessRule(AdminSid, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+                Directory.SetAccessControl(path, rootSec);
+
+                foreach (string subDir in Directory.GetDirectories(path, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        var subSec = new DirectorySecurity();
+                        subSec.SetOwner(AdminSid);
+                        subSec.AddAccessRule(new DirectoryAccessRule(AdminSid, FileSystemRights.FullControl, AccessControlType.Allow));
+                        Directory.SetAccessControl(subDir, subSec);
+                    }
+                    catch { }
+                }
+
                 foreach (string f in Directory.GetFiles(path, "*", SearchOption.AllDirectories))
                 {
-                    File.SetAttributes(f, FileAttributes.Normal);
+                    ForceDeleteFile(f);
                 }
+
                 Directory.Delete(path, true);
+                deletedDirsCount++;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("[WARN] Failed to delete directory " + path + ": " + ex.Message);
+            }
         }
 
         static void TakeOwnershipRecursive(RegistryKey parent, string subKeyName, IdentityReference owner)
@@ -351,7 +390,7 @@ namespace WinSxSStripper
         {
             try
             {
-                Match m = Regex.Match(xml, @"<assemblyIdentity[^>]*name\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase);
+                Match m = Regex.Match(xml, @"<assemblyIdentity[^>]* name\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase);
                 if (m.Success) return m.Groups[1].Value.Trim();
             }
             catch { }
@@ -370,4 +409,3 @@ namespace WinSxSStripper
         }
     }
 }
-
