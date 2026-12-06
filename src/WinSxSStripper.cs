@@ -9,6 +9,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using System.Security.AccessControl;
 using Microsoft.Win32;
 
 namespace WinSxSStripper
