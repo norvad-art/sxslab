@@ -139,13 +139,17 @@ jobs:
       - name: Install QEMU, OVMF, xdelta3, xorriso, & 7-Zip
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf xdelta3 xorriso p7zip-full
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf xdelta3 xorriso p7zip-full wimtools
           sudo chmod 666 /dev/kvm
 
       - name: Reconstruct stripped install.wim & build bootable ISO
         run: |
           xdelta3 -d -B 1073741824 -s /tmp/artifact/iso/sources/install.wim /tmp/diff/batch_${{ matrix.batch }}.vcdiff /tmp/install_trimmed.wim
           mv -f /tmp/install_trimmed.wim /tmp/artifact/iso/sources/install.wim
+
+      - name: Split trimmed WIM into 4 GB SWM chunks
+        run: |
+          wimlib-imagex split /tmp/artifact/iso/sources/install.wim /tmp/artifact/iso/sources/install.wim 3800
           cp config/test_autounattend.xml /tmp/artifact/iso/autounattend.xml
 
           EFI_BOOT="efi/microsoft/boot/efisys_noprompt.bin"
@@ -153,7 +157,6 @@ jobs:
 
           xorriso -as mkisofs \
             -iso-level 3 \
-            -udf \
             -full-iso9660-filenames \
             -volid "WIN_LTSC_TEST" \
             -eltorito-boot boot/etfsboot.com \
