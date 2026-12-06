@@ -75,10 +75,13 @@ jobs:
             Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
           }
           finally {
+            dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
+            if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim" }
+          
             dism.exe /English /Export-Image /SourceImageFile:"$wimPath" /SourceIndex:1 /DestinationImageFile:"D:\iso\sources\install_trimmed.wim" /Compress:fast
             if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim" }
+            
             Move-Item -Path "D:\iso\sources\install_trimmed.wim" -Destination "$wimPath" -Force
-
           }
 
       - name: Build minimal test ISO
