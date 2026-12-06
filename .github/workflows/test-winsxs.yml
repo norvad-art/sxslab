@@ -12,14 +12,13 @@ on:
         required: true
         type: string
 
+permissions:
+  actions: write
+  contents: read
+
 jobs:
   build-wim-diff:
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        batch: [1, 2, 3, 4, 5, 6]
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -47,69 +46,71 @@ jobs:
           run-id: ${{ github.event.inputs.rescan_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Prepare workspace & compile WinSxSStripper
+      - name: Prepare tools & generate xdelta3 patches for all 6 batches
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path "D:\work", "D:\mount" -Force | Out-Null
-          Copy-Item -Path "D:\artifact\iso\sources\install.wim" -Destination "D:\work\install.wim" -Force
+          New-Item -ItemType Directory -Path "D:\work", "D:\mount", "D:\diffs" -Force | Out-Null
 
           $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           & $csc /nologo /optimize /platform:x64 /out:D:\WinSxSStripper.exe src\WinSxSStripper.cs
           if ($LASTEXITCODE -ne 0) { throw "Failed to compile WinSxSStripper.cs" }
 
-      - name: Mount WIM, strip WinSxS batch ${{ matrix.batch }}, & inject vm_audit.ps1
-        shell: pwsh
-        run: |
-          $wimPath = "D:\work\install.wim"
-          $batchFile = "D:\artifact\batches\batch_${{ matrix.batch }}.txt"
-          if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
-
-          dism.exe /English /Mount-Image /ImageFile:"$wimPath" /Index:1 /MountDir:"D:\mount"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim" }
-
-          $success = $false
-          try {
-            & D:\WinSxSStripper.exe "D:\mount" "$batchFile"
-            if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed on batch ${{ matrix.batch }}" }
-
-            $setupScripts = "D:\mount\Windows\Setup\Scripts"
-            New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
-            Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
-            $success = $true
-          }
-          finally {
-            if ($success) {
-              dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
-              if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim" }
-
-              dism.exe /English /Export-Image /SourceImageFile:"$wimPath" /SourceIndex:1 /DestinationImageFile:"D:\work\install_trimmed.wim" /Compress:fast
-              if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim" }
-            } else {
-              dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Discard
-            }
-          }
-
-      - name: Generate compact xdelta3 patch of install.wim
-        shell: pwsh
-        run: |
           choco install xdelta3 -y --no-progress | Out-Null
-          xdelta3 -e -B 1073741824 -s "D:\artifact\iso\sources\install.wim" "D:\work\install_trimmed.wim" "D:\batch_${{ matrix.batch }}.vcdiff"
-          if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch" }
-          Get-Item "D:\batch_${{ matrix.batch }}.vcdiff" | Select-Object Name, Length
 
-      - name: Upload WIM diff artifact
+          $baseWim = "D:\artifact\iso\sources\install.wim"
+
+          foreach ($b in 1..6) {
+            Write-Host "=== Processing Batch $b ==="
+            $batchFile = "D:\artifact\batches\batch_$b.txt"
+            if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
+
+            $workWim = "D:\work\install.wim"
+            $trimmedWim = "D:\work\install_trimmed.wim"
+            Copy-Item -Path $baseWim -Destination $workWim -Force
+
+            dism.exe /English /Mount-Image /ImageFile:"$workWim" /Index:1 /MountDir:"D:\mount"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim for batch $b" }
+
+            $success = $false
+            try {
+              & D:\WinSxSStripper.exe "D:\mount" "$batchFile"
+              if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed on batch $b" }
+
+              $setupScripts = "D:\mount\Windows\Setup\Scripts"
+              New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
+              Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
+              $success = $true
+            }
+            finally {
+              if ($success) {
+                dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
+                if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim for batch $b" }
+
+                dism.exe /English /Export-Image /SourceImageFile:"$workWim" /SourceIndex:1 /DestinationImageFile:"$trimmedWim" /Compress:fast
+                if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim for batch $b" }
+              } else {
+                dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Discard
+              }
+            }
+
+            xdelta3 -e -B 1073741824 -s "$baseWim" "$trimmedWim" "D:\diffs\batch_$b.vcdiff"
+            if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch for batch $b" }
+
+            Remove-Item -Path $workWim, $trimmedWim -Force -ErrorAction SilentlyContinue
+          }
+
+          Get-ChildItem "D:\diffs\batch_*.vcdiff" | Select-Object Name, Length
+
+      - name: Upload all WIM diff patches
         uses: actions/upload-artifact@v4
         with:
-          name: wim-diff-batch-${{ matrix.batch }}
-          path: D:\batch_${{ matrix.batch }}.vcdiff
+          name: wim-diff-patches
+          path: D:\diffs\batch_*.vcdiff
           retention-days: 1
 
   boot-and-audit:
     needs: build-wim-diff
     runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -119,19 +120,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download prepared-ltsc-base artifact
+      - name: Download ISO files from prepared-ltsc-base artifact
         uses: actions/download-artifact@v4
         with:
           name: prepared-ltsc-base
           path: /tmp/artifact
+          pattern: iso/**
           run-id: ${{ github.event.inputs.prepare_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download WIM diff artifact
+      - name: Download WIM diff patch for Batch ${{ matrix.batch }}
         uses: actions/download-artifact@v4
         with:
-          name: wim-diff-batch-${{ matrix.batch }}
+          name: wim-diff-patches
           path: /tmp/diff
+          pattern: batch_${{ matrix.batch }}.vcdiff
 
       - name: Install QEMU, OVMF, xdelta3, xorriso, & 7-Zip
         run: |
@@ -206,22 +209,74 @@ jobs:
           path: /tmp/audit_batch_${{ matrix.batch }}.log
           retention-days: 14
 
-      - name: Delete temporary WIM diff artifact
-        if: always()
+  cleanup-and-summarize:
+    needs: boot-and-audit
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all audit log artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: audit-batch-*
+          path: /tmp/audits
+          merge-multiple: true
+
+      - name: Publish consolidated audit summary to GitHub Step Summary
+        run: |
+          {
+            echo "## WinSxS Batch Audit Results"
+            echo ""
+            echo "| Batch | Status | Details |"
+            echo "| :--- | :--- | :--- |"
+
+            for b in 1 2 3 4 5 6; do
+              LOG_FILE="/tmp/audits/audit_batch_${b}.log"
+              if [ -f "$LOG_FILE" ]; then
+                VERDICT=$(tr -d '\r' < "$LOG_FILE" | grep -i "OVERALL VERDICT:" | head -n 1 | cut -d':' -f2- | xargs)
+                REASON=$(tr -d '\r' < "$LOG_FILE" | grep -v -i "OVERALL VERDICT:" | head -n 1 | xargs)
+                [ -z "$VERDICT" ] && VERDICT="UNKNOWN"
+                [ -z "$REASON" ] && REASON="See audit-batch-${b} log"
+                if [[ "${VERDICT^^}" == *"PASS"* ]]; then
+                  BADGE="✅ $VERDICT"
+                else
+                  BADGE="❌ $VERDICT"
+                fi
+                echo "| Batch $b | $BADGE | $REASON |"
+              else
+                echo "| Batch $b | ⚠️ MISSING | No audit log artifact uploaded |"
+              fi
+            done
+
+            echo ""
+            echo "<details><summary>Full Audit Logs</summary>"
+            echo ""
+            for b in 1 2 3 4 5 6; do
+              LOG_FILE="/tmp/audits/audit_batch_${b}.log"
+              if [ -f "$LOG_FILE" ]; then
+                echo "### Batch $b"
+                echo '```text'
+                tr -d '\r' < "$LOG_FILE"
+                echo '```'
+              fi
+            done
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete temporary WIM diff patches artifact
         uses: actions/github-script@v7
         with:
-           script: |
-             const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
-               owner: context.repo.owner,
-               repo: context.repo.repo,
-               run_id: context.runId,
-             });
-             const target = artifacts.data.artifacts.find(a => a.name === 'wim-diff-batch-${{ matrix.batch }}');
-             if (target) {
-               await github.rest.actions.deleteArtifact({
-                 owner: context.repo.owner,
-                 repo: context.repo.repo,
-                 artifact_id: target.id,
-               });
-               console.log(`Deleted ${target.name}`);
-             }
+          script: |
+            const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+            });
+            const target = artifacts.data.artifacts.find(a => a.name === 'wim-diff-patches');
+            if (target) {
+              await github.rest.actions.deleteArtifact({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                artifact_id: target.id,
+              });
+              console.log(`Deleted ${target.name}`);
+            }
