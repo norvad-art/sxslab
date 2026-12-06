@@ -13,7 +13,7 @@ on:
         type: string
 
 jobs:
-  build-test-iso:
+  build-wim-diff:
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -30,11 +30,12 @@ jobs:
           Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
           Add-MpPreference -ExclusionPath "D:\", "$env:GITHUB_WORKSPACE" -ErrorAction SilentlyContinue
 
-      - name: Download prepared-ltsc-base artifact
+      - name: Download prepared-ltsc-base install.wim
         uses: actions/download-artifact@v4
         with:
           name: prepared-ltsc-base
           path: D:\artifact
+          pattern: iso/sources/install.wim
           run-id: ${{ github.event.inputs.prepare_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -49,8 +50,8 @@ jobs:
       - name: Prepare workspace & compile WinSxSStripper
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path "D:\iso", "D:\mount" -Force | Out-Null
-          Copy-Item -Path "D:\artifact\iso\*" -Destination "D:\iso" -Recurse -Force
+          New-Item -ItemType Directory -Path "D:\work", "D:\mount" -Force | Out-Null
+          Copy-Item -Path "D:\artifact\iso\sources\install.wim" -Destination "D:\work\install.wim" -Force
 
           $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
           & $csc /nologo /optimize /platform:x64 /out:D:\WinSxSStripper.exe src\WinSxSStripper.cs
@@ -59,13 +60,14 @@ jobs:
       - name: Mount WIM, strip WinSxS batch ${{ matrix.batch }}, & inject vm_audit.ps1
         shell: pwsh
         run: |
-          $wimPath = "D:\iso\sources\install.wim"
+          $wimPath = "D:\work\install.wim"
           $batchFile = "D:\artifact\batches\batch_${{ matrix.batch }}.txt"
           if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
 
           dism.exe /English /Mount-Image /ImageFile:"$wimPath" /Index:1 /MountDir:"D:\mount"
           if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim" }
 
+          $success = $false
           try {
             & D:\WinSxSStripper.exe "D:\mount" "$batchFile"
             if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed on batch ${{ matrix.batch }}" }
@@ -73,48 +75,37 @@ jobs:
             $setupScripts = "D:\mount\Windows\Setup\Scripts"
             New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
             Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
+            $success = $true
           }
           finally {
-            dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
-            if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim" }
-          
-            dism.exe /English /Export-Image /SourceImageFile:"$wimPath" /SourceIndex:1 /DestinationImageFile:"D:\iso\sources\install_trimmed.wim" /Compress:fast
-            if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim" }
-            
-            Move-Item -Path "D:\iso\sources\install_trimmed.wim" -Destination "$wimPath" -Force
+            if ($success) {
+              dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
+              if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim" }
+
+              dism.exe /English /Export-Image /SourceImageFile:"$wimPath" /SourceIndex:1 /DestinationImageFile:"D:\work\install_trimmed.wim" /Compress:fast
+              if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim" }
+            } else {
+              dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Discard
+            }
           }
 
-      - name: Build minimal test ISO
+      - name: Generate compact xdelta3 patch of install.wim
         shell: pwsh
         run: |
-          Copy-Item -Path "config\test_autounattend.xml" -Destination "D:\iso\autounattend.xml" -Force
+          choco install xdelta3 -y --no-progress | Out-Null
+          xdelta3 -e -s "D:\artifact\iso\sources\install.wim" "D:\work\install_trimmed.wim" "D:\batch_${{ matrix.batch }}.vcdiff"
+          if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch" }
+          Get-Item "D:\batch_${{ matrix.batch }}.vcdiff" | Select-Object Name, Length
 
-          $oscdimg = Resolve-Path "scripts\oscdimg.exe" -ErrorAction SilentlyContinue
-          if (-not $oscdimg) {
-            choco install windows-adk-oscdimg -y --no-progress | Out-Null
-            $oscdimg = Get-ChildItem "C:\Program Files (x86)\Windows Kits" -Filter "oscdimg.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-          } else {
-            $oscdimg = $oscdimg.Path
-          }
-
-          $efiBoot = if (Test-Path "D:\iso\efi\microsoft\boot\efisys_noprompt.bin") {
-            "D:\iso\efi\microsoft\boot\efisys_noprompt.bin"
-          } else {
-            "D:\iso\efi\microsoft\boot\efisys.bin"
-          }
-
-          & "$oscdimg" -m -o -u2 -udfver102 "-bootdata:2#p0,e,bD:\iso\boot\etfsboot.com#pEF,e,b$efiBoot" "D:\iso" "D:\test.iso"
-          if ($LASTEXITCODE -ne 0) { throw "oscdimg.exe failed to build test.iso" }
-
-      - name: Upload test ISO artifact
+      - name: Upload WIM diff artifact
         uses: actions/upload-artifact@v4
         with:
-          name: test-iso-batch-${{ matrix.batch }}
-          path: D:\test.iso
+          name: wim-diff-batch-${{ matrix.batch }}
+          path: D:\batch_${{ matrix.batch }}.vcdiff
           retention-days: 1
 
   boot-and-audit:
-    needs: build-test-iso
+    needs: build-wim-diff
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -122,17 +113,51 @@ jobs:
         batch: [1, 2, 3, 4, 5, 6]
 
     steps:
-      - name: Download test ISO artifact
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download prepared-ltsc-base artifact
         uses: actions/download-artifact@v4
         with:
-          name: test-iso-batch-${{ matrix.batch }}
-          path: /tmp/iso
+          name: prepared-ltsc-base
+          path: /tmp/artifact
+          run-id: ${{ github.event.inputs.prepare_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install QEMU, OVMF, & 7-Zip
+      - name: Download WIM diff artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wim-diff-batch-${{ matrix.batch }}
+          path: /tmp/diff
+
+      - name: Install QEMU, OVMF, xdelta3, xorriso, & 7-Zip
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf p7zip-full
+          sudo apt-get install -y -qq qemu-system-x86 qemu-utils ovmf xdelta3 xorriso p7zip-full
           sudo chmod 666 /dev/kvm
+
+      - name: Reconstruct stripped install.wim & build bootable ISO
+        run: |
+          xdelta3 -d -s /tmp/artifact/iso/sources/install.wim /tmp/diff/batch_${{ matrix.batch }}.vcdiff /tmp/install_trimmed.wim
+          mv -f /tmp/install_trimmed.wim /tmp/artifact/iso/sources/install.wim
+          cp config/test_autounattend.xml /tmp/artifact/iso/autounattend.xml
+
+          EFI_BOOT="efi/microsoft/boot/efisys_noprompt.bin"
+          [ ! -f "/tmp/artifact/iso/$EFI_BOOT" ] && EFI_BOOT="efi/microsoft/boot/efisys.bin"
+
+          xorriso -as mkisofs \
+            -iso-level 3 \
+            -full-iso9660-filenames \
+            -volid "WIN_LTSC_TEST" \
+            -eltorito-boot boot/etfsboot.com \
+            -no-emul-boot \
+            -boot-load-size 8 \
+            -eltorito-alt-boot \
+            -e "$EFI_BOOT" \
+            -no-emul-boot \
+            -isohybrid-gpt-basdat \
+            -o /tmp/test.iso \
+            /tmp/artifact/iso
 
       - name: Boot headless KVM VM for Batch ${{ matrix.batch }}
         run: |
@@ -150,7 +175,7 @@ jobs:
             -m 6144 \
             -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
             -drive file=/tmp/vm/disk.vhdx,if=ide,format=vhdx,cache=unsafe \
-            -cdrom /tmp/iso/test.iso \
+            -cdrom /tmp/test.iso \
             -boot order=cd \
             -netdev user,id=net0 \
             -device e1000,netdev=net0 \
@@ -177,7 +202,7 @@ jobs:
           path: /tmp/audit_batch_${{ matrix.batch }}.log
           retention-days: 14
 
-      - name: Delete temporary test ISO artifact
+      - name: Delete temporary WIM diff artifact
         if: always()
         uses: actions/github-script@v7
         with:
@@ -187,7 +212,7 @@ jobs:
                repo: context.repo.repo,
                run_id: context.runId,
              });
-             const target = artifacts.data.artifacts.find(a => a.name === 'test-iso-batch-${{ matrix.batch }}');
+             const target = artifacts.data.artifacts.find(a => a.name === 'wim-diff-batch-${{ matrix.batch }}');
              if (target) {
                await github.rest.actions.deleteArtifact({
                  owner: context.repo.owner,
