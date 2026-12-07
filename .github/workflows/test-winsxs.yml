@@ -91,7 +91,7 @@ jobs:
       
               Remove-Item -Path $workWim, $trimmedWim -Force -ErrorAction SilentlyContinue
             }
-            $jobs += $job -ArgumentList $b
+            $jobs += $job
           }
           
           # Wait for all jobs to complete
