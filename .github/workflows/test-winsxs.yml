@@ -54,93 +54,79 @@ jobs:
           # Install xdelta3 via Chocolatey
           choco install xdelta3 -y --no-progress
 
-          # Compile WinSxSStripper.cs to D:\WinSxSStripper.exe
-          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /nologo /optimize /out:D:\WinSxSStripper.exe "$env:GITHUB_WORKSPACE\src\WinSxSStripper.cs"
+          # Compile standalone WinSxSStripper.cs as 64-bit to D:\WinSxSStripper.exe
+          $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /optimize /platform:x64 /out:D:\WinSxSStripper.exe "$env:GITHUB_WORKSPACE\src\WinSxSStripper.cs"
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path "D:\WinSxSStripper.exe")) {
             throw "Failed to compile WinSxSStripper.cs"
           }
 
-      - name: Generate xdelta3 patches for all 6 batches (PARALLEL)
+      - name: Generate xdelta3 patches for all 6 batches (THROTTLED PARALLEL)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Path "D:\diffs", "D:\work", "D:\mount" -Force | Out-Null
 
-          $batchNumbers = 1..6
-          $jobs = @()
+          $workspace = $env:GITHUB_WORKSPACE
+          $baseWim   = "D:\artifact\iso\sources\install.wim"
 
-          foreach ($b in $batchNumbers) {
-            $job = Start-Job -ArgumentList $b, $env:GITHUB_WORKSPACE {
-              param($BatchNum, $Workspace)
-              $ErrorActionPreference = "Stop"
+          # Throttle to 2 concurrent batches to prevent 16 GB RAM exhaustion & disk thrashing
+          1..6 | ForEach-Object -ThrottleLimit 2 -Parallel {
+            $ErrorActionPreference = "Stop"
+            $BatchNum  = $_
+            $Workspace = $using:workspace
+            $BaseWim   = $using:baseWim
 
-              Write-Host "=== Processing Batch $BatchNum ==="
-              $batchFile = "D:\artifact\batches\batch_$BatchNum.txt"
-              if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
+            Write-Host "=== Processing Batch $BatchNum ==="
+            $batchFile = "D:\artifact\batches\batch_$BatchNum.txt"
+            if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
 
-              # Isolate directories per batch to avoid file locks and DISM mount collisions
-              $jobWorkDir = "D:\work\batch_$BatchNum"
-              $mountDir   = "D:\mount\batch_$BatchNum"
-              New-Item -ItemType Directory -Path $jobWorkDir, $mountDir -Force | Out-Null
+            # Isolate directories per batch to prevent parallel file/DISM collisions
+            $jobWorkDir = "D:\work\batch_$BatchNum"
+            $mountDir   = "D:\mount\batch_$BatchNum"
+            New-Item -ItemType Directory -Path $jobWorkDir, $mountDir -Force | Out-Null
 
-              $workWim    = "$jobWorkDir\install.wim"
-              $trimmedWim = "$jobWorkDir\install_trimmed.wim"
-              $baseWim    = "D:\artifact\iso\sources\install.wim"
+            $workWim    = "$jobWorkDir\install.wim"
+            $trimmedWim = "$jobWorkDir\install_trimmed.wim"
 
-              Copy-Item -Path $baseWim -Destination $workWim -Force
+            Copy-Item -Path $BaseWim -Destination $workWim -Force
 
-              dism.exe /English /Mount-Image /ImageFile:"$workWim" /Index:1 /MountDir:"$mountDir"
-              if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim for batch $BatchNum" }
+            dism.exe /English /Mount-Image /ImageFile:"$workWim" /Index:1 /MountDir:"$mountDir"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim for batch $BatchNum" }
 
-              $mounted = $true
-              try {
-                & D:\WinSxSStripper.exe "$mountDir" "$batchFile"
-                if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed on batch $BatchNum" }
+            $mounted = $true
+            try {
+              & D:\WinSxSStripper.exe "$mountDir" "$batchFile"
+              if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed on batch $BatchNum" }
 
-                $setupScripts = "$mountDir\Windows\Setup\Scripts"
-                New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
-                Copy-Item -Path "$Workspace\scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
-              }
-              catch {
-                dism.exe /English /Unmount-Image /MountDir:"$mountDir" /Discard | Out-Null
-                $mounted = $false
-                throw
-              }
-              finally {
-                if ($mounted) {
-                  dism.exe /English /Unmount-Image /MountDir:"$mountDir" /Commit
-                  if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim for batch $BatchNum" }
-                }
-              }
-
-              dism.exe /English /Export-Image /SourceImageFile:"$workWim" /SourceIndex:1 /DestinationImageFile:"$trimmedWim" /Compress:fast
-              if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim for batch $BatchNum" }
-
-              $xdeltaWim = "D:\diffs\batch_$BatchNum.vcdiff"
-              xdelta3 -e -B 1073741824 -s "$baseWim" "$trimmedWim" "$xdeltaWim"
-              if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch for batch $BatchNum" }
-
-              Remove-Item -Path $jobWorkDir, $mountDir -Recurse -Force -ErrorAction SilentlyContinue
+              $setupScripts = "$mountDir\Windows\Setup\Scripts"
+              New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
+              Copy-Item -Path "$Workspace\scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
             }
-            $jobs += $job
+            catch {
+              dism.exe /English /Unmount-Image /MountDir:"$mountDir" /Discard | Out-Null
+              $mounted = $false
+              throw
+            }
+            finally {
+              if ($mounted) {
+                dism.exe /English /Unmount-Image /MountDir:"$mountDir" /Commit
+                if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim for batch $BatchNum" }
+              }
+            }
+
+            # Skip WIM compression (/Compress:none) since xdelta3 diffs and deletes it immediately
+            dism.exe /English /Export-Image /SourceImageFile:"$workWim" /SourceIndex:1 /DestinationImageFile:"$trimmedWim" /Compress:none
+            if ($LASTEXITCODE -ne 0) { throw "Failed to export install.wim for batch $BatchNum" }
+
+            $xdeltaWim = "D:\diffs\batch_$BatchNum.vcdiff"
+            xdelta3 -e -B 1073741824 -s "$BaseWim" "$trimmedWim" "$xdeltaWim"
+            if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch for batch $BatchNum" }
+
+            Remove-Item -Path $jobWorkDir, $mountDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "=== Completed Batch $BatchNum ==="
           }
 
-          # Wait for all jobs to complete
-          Wait-Job $jobs | Out-Null
-
-          # Check for errors and surface actual child job failure details
-          $failed = $false
-          foreach ($job in $jobs) {
-            Receive-Job $job
-            if ($job.State -ne "Completed") {
-              $errDetail = ($job.ChildJobs[0].Error | Out-String).Trim()
-              Write-Error "Batch job $($job.Name) failed:`n$errDetail"
-              $failed = $true
-            }
-          }
-          if ($failed) { throw "One or more parallel batch jobs failed." }
-
-          # Output results
           Get-ChildItem "D:\diffs\batch_*.vcdiff" | Select-Object Name, Length
 
       - name: Upload all WIM diff patches
@@ -162,10 +148,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install required packages
+      - name: Install required Linux virtualization & WIM tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xdelta3 xorriso qemu-system-x86 qemu-utils ovmf p7zip-full
+          sudo apt-get install -y xdelta3 wimtools xorriso qemu-system-x86 qemu-utils ovmf p7zip-full
 
       - name: Download ISO files from prepared-ltsc-base artifact
         uses: actions/download-artifact@v4
@@ -183,13 +169,18 @@ jobs:
           path: /tmp/diff
           pattern: batch_${{ matrix.batch }}.vcdiff
 
-      - name: Reconstruct stripped install.wim from patch
+      - name: Reconstruct stripped WIM, split under 4GB, & build tiny boot ISO
         run: |
-          xdelta3 -d -B 1073741824 -s /tmp/artifact/iso/sources/install.wim /tmp/diff/batch_${{ matrix.batch }}.vcdiff /tmp/install_trimmed.wim
-          mv -f /tmp/install_trimmed.wim /tmp/artifact/iso/sources/install.wim
+          mkdir -p /tmp/wim_drive/sources
 
-      - name: Build bootable ISO from trimmed WIM
-        run: |
+          # 1. Reconstruct 6 GB patched WIM (no -B flag needed for decompression)
+          xdelta3 -d -s /tmp/artifact/iso/sources/install.wim /tmp/diff/batch_${{ matrix.batch }}.vcdiff /tmp/install_trimmed.wim
+
+          # 2. Split into <4 GB .swm chunks for FAT32 virtual drive compatibility
+          wimsplit /tmp/install_trimmed.wim /tmp/wim_drive/sources/install.swm 3500
+          rm -f /tmp/install_trimmed.wim /tmp/artifact/iso/sources/install.wim
+
+          # 3. Pack ~400 MB boot-only ISO (skips packing 6 GB install.wim)
           cp config/test_autounattend.xml /tmp/artifact/iso/autounattend.xml
 
           EFI_BOOT="efi/microsoft/boot/efisys_noprompt.bin"
@@ -198,7 +189,7 @@ jobs:
           xorriso -as mkisofs \
             -iso-level 3 \
             -full-iso9660-filenames \
-            -volid "WIN_LTSC_TEST" \
+            -volid "WIN_LTSC_BOOT" \
             -eltorito-boot boot/etfsboot.com \
             -no-emul-boot \
             -boot-load-size 8 \
@@ -206,13 +197,14 @@ jobs:
             -e "$EFI_BOOT" \
             -no-emul-boot \
             -isohybrid-gpt-basdat \
-            -o /tmp/test.iso \
+            -o /tmp/boot.iso \
             /tmp/artifact/iso
 
       - name: Boot headless KVM VM for Batch ${{ matrix.batch }}
         run: |
           mkdir -p /tmp/vm
-          qemu-img create -f vhdx /tmp/vm/disk.vhdx 40G
+          # 105G sparse qcow2 satisfies the 100-4000 GiB target disk filter in test_autounattend.xml
+          qemu-img create -f qcow2 /tmp/vm/disk.qcow2 105G
 
           OVMF_CODE=$(find /usr/share/OVMF /usr/share/edk2 -name "OVMF_CODE*.fd" 2>/dev/null | head -n 1)
           echo "Using OVMF: $OVMF_CODE"
@@ -224,9 +216,11 @@ jobs:
             -smp 4 \
             -m 6144 \
             -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
-            -drive file=/tmp/vm/disk.vhdx,if=ide,format=vhdx,cache=unsafe \
-            -cdrom /tmp/test.iso \
-            -boot order=cd \
+            -drive file=/tmp/vm/disk.qcow2,if=none,id=nvm,format=qcow2,cache=unsafe \
+            -device nvme,serial=deadbeef,drive=nvm \
+            -drive file=/tmp/boot.iso,media=cdrom,readonly=on \
+            -drive file=fat:ro:/tmp/wim_drive,format=raw,readonly=on \
+            -boot order=d \
             -netdev user,id=net0 \
             -device e1000,netdev=net0 \
             -display none || echo "VM exited or timed out for Batch ${{ matrix.batch }}"
@@ -234,7 +228,7 @@ jobs:
       - name: Extract audit_result.log from VM disk
         if: always()
         run: |
-          7z e /tmp/vm/disk.vhdx "audit_result.log" -o/tmp/vm -r -y || true
+          7z e /tmp/vm/disk.qcow2 "audit_result.log" -o/tmp/vm -r -y || true
           if [ -f /tmp/vm/audit_result.log ]; then
             mv /tmp/vm/audit_result.log /tmp/audit_batch_${{ matrix.batch }}.log
           else
