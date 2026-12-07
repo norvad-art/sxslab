@@ -46,59 +46,67 @@ jobs:
           run-id: ${{ github.event.inputs.rescan_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Prepare tools & generate xdelta3 patches for all 6 batches
+      - name: Prepare tools & generate xdelta3 patches for all 6 batches (PARALLEL)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path "D:\work", "D:\mount", "D:\diffs" -Force | Out-Null
+          # Parallel processing of 6 batches using Start-Job
+          $batchNumbers = 1..6
+          $jobs = @()
+          
+          foreach ($b in $batchNumbers) {
+            $job = Start-Job {
+              $using:b = $b
+              Write-Host "=== Processing Batch $using:b ==="
+              $batchFile = "D:\artifact\batches\batch_$using:b.txt"
+              if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
 
-          $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /nologo /optimize /platform:x64 /out:D:\WinSxSStripper.exe src\WinSxSStripper.cs
-          if ($LASTEXITCODE -ne 0) { throw "Failed to compile WinSxSStripper.cs" }
+              $workWim = "D:\work\install.wim"
+              $trimmedWim = "D:\work\install_trimmed.wim"
+              $baseWim = "D:\artifact\iso\sources\install.wim"
 
-          choco install xdelta3 -y --no-progress | Out-Null
+              Copy-Item -Path $baseWim -Destination $workWim -Force
 
-          $baseWim = "D:\artifact\iso\sources\install.wim"
+              dism.exe /English /Mount-Image /ImageFile:"$workWim" /Index:1 /MountDir:"D:\mount"
+              if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim for batch $using:b" }
 
-          foreach ($b in 1..6) {
-            Write-Host "=== Processing Batch $b ==="
-            $batchFile = "D:\artifact\batches\batch_$b.txt"
-            if (-not (Test-Path $batchFile)) { throw "Batch file not found: $batchFile" }
+              try {
+                & D:\WinSxSStripper.exe "D:\mount" "$batchFile"
+                if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed on batch $using:b" }
 
-            $workWim = "D:\work\install.wim"
-            $trimmedWim = "D:\work\install_trimmed.wim"
-            Copy-Item -Path $baseWim -Destination $workWim -Force
-
-            dism.exe /English /Mount-Image /ImageFile:"$workWim" /Index:1 /MountDir:"D:\mount"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim for batch $b" }
-
-            $success = $false
-            try {
-              & D:\WinSxSStripper.exe "D:\mount" "$batchFile"
-              if ($LASTEXITCODE -ne 0) { throw "WinSxSStripper failed on batch $b" }
-
-              $setupScripts = "D:\mount\Windows\Setup\Scripts"
-              New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
-              Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
-              $success = $true
-            }
-            finally {
-              if ($success) {
+                $setupScripts = "D:\mount\Windows\Setup\Scripts"
+                New-Item -ItemType Directory -Path $setupScripts -Force | Out-Null
+                Copy-Item -Path "scripts\vm_audit.ps1" -Destination "$setupScripts\vm_audit.ps1" -Force
+              }
+              finally {
                 dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Commit
-                if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim for batch $b" }
+                if ($LASTEXITCODE -ne 0) { throw "Failed to unmount and commit install.wim for batch $using:b" }
 
                 dism.exe /English /Export-Image /SourceImageFile:"$workWim" /SourceIndex:1 /DestinationImageFile:"$trimmedWim" /Compress:fast
-                if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim for batch $b" }
-              } else {
-                dism.exe /English /Unmount-Image /MountDir:"D:\mount" /Discard
+                if ($LASTEXITCODE -ne 0) { throw "Failed to export compressed install.wim for batch $using:b" }
               }
+
+              $xdeltaWim = "D:\diffs\batch_$using:b.vcdiff"
+              xdelta3 -e -B 1073741824 -s "$baseWim" "$trimmedWim" $xdeltaWim
+              if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch for batch $using:b" }
+
+              Remove-Item -Path $workWim, $trimmedWim -Force -ErrorAction SilentlyContinue
             }
-
-            xdelta3 -e -B 1073741824 -s "$baseWim" "$trimmedWim" "D:\diffs\batch_$b.vcdiff"
-            if ($LASTEXITCODE -ne 0) { throw "xdelta3 failed to generate patch for batch $b" }
-
-            Remove-Item -Path $workWim, $trimmedWim -Force -ErrorAction SilentlyContinue
+            $jobs += $job
           }
-
+          
+          # Wait for all jobs to complete
+          Wait-Job $jobs
+          
+          # Check for errors
+          foreach ($job in $jobs) {
+            $exitCode = $job.StateInfo.State
+            if ($exitCode -ne "Completed") {
+              throw "Job failed: $($job.FailureException)"
+            }
+            Write-Host "Job completed: $($job.Name)"
+          }
+          
+          # Output results
           Get-ChildItem "D:\diffs\batch_*.vcdiff" | Select-Object Name, Length
 
       - name: Upload all WIM diff patches
