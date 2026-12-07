@@ -54,7 +54,7 @@ jobs:
           $jobs = @()
           
           foreach ($b in $batchNumbers) {
-            $job = Start-Job {
+            $job = Start-Job -ArgumentList $b {
               param($BatchNum)
               Write-Host "=== Processing Batch $BatchNum ==="
               $batchFile = "D:\artifact\batches\batch_$BatchNum.txt"
