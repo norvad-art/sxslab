@@ -151,7 +151,7 @@ jobs:
       - name: Install required Linux virtualization & WIM tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y xdelta3 wimtools xorriso qemu-system-x86 qemu-utils ovmf p7zip-full
+          sudo apt-get install -y xdelta3 wimtools xorriso qemu-system-x86 qemu-utils ovmf mtools dosfstools libguestfs-tools
 
       - name: Download ISO files from prepared-ltsc-base artifact
         uses: actions/download-artifact@v4
@@ -169,18 +169,23 @@ jobs:
           path: /tmp/diff
           pattern: batch_${{ matrix.batch }}.vcdiff
 
-      - name: Reconstruct stripped WIM, split under 4GB, & build tiny boot ISO
+      - name: Reconstruct stripped WIM, build FAT32 WIM disk, & build boot ISO
         run: |
           mkdir -p /tmp/wim_drive/sources
 
-          # 1. Reconstruct 6 GB patched WIM (no -B flag needed for decompression)
+          # 1. Reconstruct patched WIM
           xdelta3 -d -s /tmp/artifact/iso/sources/install.wim /tmp/diff/batch_${{ matrix.batch }}.vcdiff /tmp/install_trimmed.wim
 
-          # 2. Split into <4 GB .swm chunks for FAT32 virtual drive compatibility
+          # 2. Split into <4 GB .swm chunks and pack into a real 7 GB FAT32 disk image
+          # (Avoids QEMU vvfat 500MB limit; <30GB size ensures target.vbs ignores it)
           wimsplit /tmp/install_trimmed.wim /tmp/wim_drive/sources/install.swm 3500
           rm -f /tmp/install_trimmed.wim /tmp/artifact/iso/sources/install.wim
 
-          # 3. Pack ~400 MB boot-only ISO (skips packing 6 GB install.wim)
+          truncate -s 7G /tmp/wim_drive.img
+          mkfs.vfat -F 32 /tmp/wim_drive.img
+          mcopy -s -i /tmp/wim_drive.img /tmp/wim_drive/* ::/
+
+          # 3. Pack boot-only ISO with autounattend.xml
           cp config/test_autounattend.xml /tmp/artifact/iso/autounattend.xml
 
           EFI_BOOT="efi/microsoft/boot/efisys_noprompt.bin"
@@ -203,12 +208,13 @@ jobs:
       - name: Boot headless KVM VM for Batch ${{ matrix.batch }}
         run: |
           mkdir -p /tmp/vm
-          # 105G sparse qcow2 satisfies the 100-4000 GiB target disk filter in test_autounattend.xml
+          # 105G sparse qcow2 satisfies the 30-4000 GiB target disk filter in test_autounattend.xml
           qemu-img create -f qcow2 /tmp/vm/disk.qcow2 105G
 
           OVMF_CODE=$(find /usr/share/OVMF /usr/share/edk2 -name "OVMF_CODE*.fd" 2>/dev/null | head -n 1)
           echo "Using OVMF: $OVMF_CODE"
 
+          # Use AHCI (ide-hd) so WinPE WMI reports InterfaceType="IDE" and Index=0
           timeout 25m qemu-system-x86_64 \
             -enable-kvm \
             -machine q35 \
@@ -216,27 +222,33 @@ jobs:
             -smp 4 \
             -m 6144 \
             -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
-            -drive file=/tmp/vm/disk.qcow2,if=none,id=nvm,format=qcow2,cache=unsafe \
-            -device nvme,serial=deadbeef,drive=nvm \
+            -device ahci,id=ahci \
+            -drive file=/tmp/vm/disk.qcow2,if=none,id=hd0,format=qcow2,cache=unsafe \
+            -device ide-hd,drive=hd0,bus=ahci.0 \
+            -drive file=/tmp/wim_drive.img,if=none,id=hd1,format=raw,readonly=on \
+            -device ide-hd,drive=hd1,bus=ahci.1 \
             -drive file=/tmp/boot.iso,media=cdrom,readonly=on \
-            -drive file=fat:ro:/tmp/wim_drive,format=raw,readonly=on \
             -boot order=d \
             -netdev user,id=net0 \
             -device e1000,netdev=net0 \
+            -serial file:/tmp/vm/serial.log \
             -display none || echo "VM exited or timed out for Batch ${{ matrix.batch }}"
 
       - name: Extract audit_result.log from VM disk
         if: always()
         run: |
-          7z e /tmp/vm/disk.qcow2 "audit_result.log" -o/tmp/vm -r -y || true
-          if [ -f /tmp/vm/audit_result.log ]; then
-            mv /tmp/vm/audit_result.log /tmp/audit_batch_${{ matrix.batch }}.log
-          else
+          # Use libguestfs (virt-cat) instead of 7z to reliably read NTFS inside qcow2
+          sudo virt-cat -a /tmp/vm/disk.qcow2 /audit_result.log > /tmp/audit_batch_${{ matrix.batch }}.log 2>/dev/null || true
+
+          if [ ! -s /tmp/audit_batch_${{ matrix.batch }}.log ]; then
             printf "OVERALL VERDICT: FAIL\r\nReason: VM did not complete setup or audit_result.log was not created (Batch ${{ matrix.batch }}).\r\n" > /tmp/audit_batch_${{ matrix.batch }}.log
+            echo "=== UEFI Serial Console Output ==="
+            cat /tmp/vm/serial.log || true
           fi
 
           echo "=== Audit Summary for Batch ${{ matrix.batch }} ==="
           cat /tmp/audit_batch_${{ matrix.batch }}.log
+
 
       - name: Upload audit log artifact
         if: always()
