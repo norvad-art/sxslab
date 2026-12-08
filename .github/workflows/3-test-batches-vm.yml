@@ -279,13 +279,19 @@ jobs:
         run: |
           $batchId = "${{ matrix.batch }}"
           $diffPath = "D:\work\vm\batch-$batchId.vhdx"
+          $rawPath = "D:\work\vm\batch-$batchId.raw"
           $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
+          $qemuImg = "C:\Program Files\qemu\qemu-img.exe"
 
           if (-not (Test-Path $qemu)) { throw "qemu-system-x86_64.exe not found." }
 
           $ovmfFile = Get-ChildItem -Path "C:\Program Files\qemu" -Filter "edk2-x86_64-code.fd" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $ovmfFile) { throw "OVMF UEFI firmware (edk2-x86_64-code.fd) not found under C:\Program Files\qemu." }
           $ovmf = $ovmfFile.FullName
+
+          Write-Host "Flattening differencing VHDX to raw image for fast QEMU boot..."
+          & $qemuImg convert -f vhdx -O raw "$diffPath" "$rawPath"
+          if ($LASTEXITCODE -ne 0) { throw "qemu-img convert to raw failed for batch $batchId." }
 
           $accel = if ((Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue).State -eq "Enabled") {
             "whpx,kernel-irqchip=off"
@@ -296,12 +302,14 @@ jobs:
           Write-Host "Booting batch '$batchId' in QEMU (accel=$accel) using firmware $ovmf..."
           $proc = Start-Process -FilePath $qemu -PassThru -NoNewWindow -ArgumentList @(
             "-machine", "q35,accel=$accel",
-            "-cpu", "max",
+            "-cpu", "Haswell",
             "-m", "4096",
             "-smp", "4",
             "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
-            "-drive", "file=$diffPath,if=none,id=hd0,format=vhdx",
+            "-drive", "file=$rawPath,if=none,id=hd0,format=raw",
             "-device", "ide-hd,drive=hd0,bus=ide.0",
+            "-netdev", "user,id=net0",
+            "-device", "e1000,netdev=net0",
             "-display", "none",
             "-no-reboot"
           )
@@ -311,6 +319,11 @@ jobs:
             "### Batch Result: ``$batchId`` -> TIMEOUT (Boot Hang / BSOD)" >> $env:GITHUB_STEP_SUMMARY
             throw "Batch '$batchId' timed out after 20 minutes (likely boot loop or BSOD)."
           }
+
+          Remove-Item -Path $diffPath -Force -ErrorAction SilentlyContinue
+          & $qemuImg convert -f raw -O vhdx -o subformat=dynamic "$rawPath" "$diffPath"
+          if ($LASTEXITCODE -ne 0) { throw "qemu-img convert back to VHDX failed for batch $batchId." }
+          Remove-Item -Path $rawPath -Force -ErrorAction SilentlyContinue
 
           $disk = Mount-VHD -Path $diffPath -Passthru
           try {
