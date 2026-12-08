@@ -29,6 +29,20 @@ try
             );
             return 0;
 
+        case "strip":
+            if (args.Length < 4)
+            {
+                Console.Error.WriteLine("Usage: WinSlim.Cli.exe strip <MountDir> <DbPath> <BatchJson>");
+                return 1;
+            }
+
+            SurgicalRemover.RemoveBatch(
+                Path.GetFullPath(args[1]),
+                Path.GetFullPath(args[2]),
+                Path.GetFullPath(args[3])
+            );
+            return 0;
+
         default:
             Console.Error.WriteLine($"Unknown command: {command}");
             PrintUsage();
@@ -45,4 +59,5 @@ static void PrintUsage()
 {
     Console.WriteLine("WinSlim.Cli Commands:");
     Console.WriteLine("  index <MountDir> <RulesJson> <SchemaSql> <ExclusionsTxt> <OutDbPath> <OutCatalogJson>");
+    Console.WriteLine("  strip <MountDir> <DbPath> <BatchJson>");
 }
