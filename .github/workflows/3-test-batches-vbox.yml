@@ -22,7 +22,7 @@ permissions:
 jobs:
   prepare-golden-vhdx:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     outputs:
       batches: ${{ steps.make-batches.outputs.batches }}
 
@@ -54,16 +54,12 @@ jobs:
           run-id: ${{ github.event.inputs.db_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install QEMU & Create Golden VHDX from install.wim
+      - name: Create Golden VHDX from install.wim
         shell: pwsh
         run: |
           foreach ($d in @("D:\work\vm", "D:\work\batches", "D:\work\out")) {
             New-Item -ItemType Directory -Path $d -Force | Out-Null
           }
-
-          Write-Host "Installing QEMU..."
-          choco install qemu -y --no-progress | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "Failed to install QEMU." }
 
           $wimPath = "D:\work\wim\install.wim"
           $vhdxPath = "D:\work\vm\golden-19044.vhdx"
@@ -102,44 +98,53 @@ jobs:
           finally {
             Dismount-VHD -Path $vhdxPath
           }
-          
-      - name: Boot Golden VHDX Once in QEMU to Complete First-Boot OOBE
+
+      - name: Boot Golden VHDX Once in VirtualBox to Complete First-Boot OOBE
         shell: pwsh
         run: |
-          $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
+          $vbox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+          if (-not (Test-Path $vbox)) {
+            choco install virtualbox -y --no-progress | Out-Null
+            if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
+          }
+
           $vhdxPath = "D:\work\vm\golden-19044.vhdx"
+          $vmName = "WinSlimGolden"
 
-          if (-not (Test-Path $qemu)) { throw "qemu-system-x86_64.exe not found." }
+          & $vbox unregistervm $vmName --delete 2>$null
+          & $vbox createvm --name $vmName --ostype "Windows10_64" --register
+          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
+          & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
+          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$vhdxPath"
 
-          $ovmfFile = Get-ChildItem -Path "C:\Program Files\qemu" -Filter "edk2-x86_64-code.fd" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $ovmfFile) { throw "OVMF UEFI firmware (edk2-x86_64-code.fd) not found under C:\Program Files\qemu." }
-          $ovmf = $ovmfFile.FullName
+          Write-Host "Starting VirtualBox VM ($vmName) for initial OOBE boot..."
+          & $vbox startvm $vmName --type headless
 
-          $accel = if ((Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue).State -eq "Enabled") {
-            "whpx,kernel-irqchip=off"
-          } else {
-            "tcg,thread=multi"
-          }
-          Write-Host "Booting Golden VHDX with QEMU accel=$accel using firmware $ovmf..."
-
-          $proc = Start-Process -FilePath $qemu -PassThru -NoNewWindow -ArgumentList @(
-            "-machine", "q35,accel=$accel",
-            "-cpu", "max",
-            "-m", "4096",
-            "-smp", "4",
-            "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
-            "-drive", "file=$vhdxPath,if=none,id=hd0,format=vhdx",
-            "-device", "ide-hd,drive=hd0,bus=ide.0",
-            "-display", "none",
-            "-no-reboot"
-          )
-
-          if (-not $proc.WaitForExit(1800000)) {
-            $proc.Kill()
-            throw "Golden VHDX initial OOBE boot timed out after 30 minutes."
+          $deadline = (Get-Date).AddMinutes(12)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 10
+            $info = & $vbox showvminfo $vmName --machinereadable
+            if ($info -match 'VMState="poweroff"') {
+              Write-Host "Golden VHDX VM powered off cleanly."
+              break
+            }
           }
 
-          # Verify OOBE smoke test passed and clean up result file before freezing Golden VHDX
+          $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
+          if ($finalState -notmatch 'VMState="poweroff"') {
+            & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-screen.png" 2>$null
+            & $vbox controlvm $vmName poweroff 2>$null
+            Start-Sleep -Seconds 3
+            & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none 2>$null
+            & $vbox closemedium disk "$vhdxPath" 2>$null
+            & $vbox unregistervm $vmName --delete 2>$null
+            throw "Golden VHDX initial OOBE boot timed out after 12 minutes ($finalState)."
+          }
+
+          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
+          & $vbox closemedium disk "$vhdxPath"
+          & $vbox unregistervm $vmName --delete
+
           $disk = Mount-VHD -Path $vhdxPath -Passthru
           try {
             $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
@@ -153,6 +158,14 @@ jobs:
           finally {
             Dismount-VHD -Path $vhdxPath
           }
+
+      - name: Upload VirtualBox Timeout Screenshot on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vbox-timeout-debug
+          path: D:\work\vm\timeout-screen.png
+          if-no-files-found: ignore
 
       - name: Generate Non-DISM Test Batches
         id: make-batches
@@ -227,9 +240,6 @@ jobs:
             -o "D:\work\bin"
           if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
 
-          choco install qemu -y --no-progress | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "Failed to install QEMU." }
-
       - name: Download compiled-build-db Artifact
         uses: actions/download-artifact@v4
         with:
@@ -274,58 +284,81 @@ jobs:
             Dismount-VHD -Path $diffPath
           }
 
-      - name: Boot Golden VHDX Once in VirtualBox to Complete First-Boot OOBE
+      - name: Boot Differencing VHDX in VirtualBox & Evaluate Smoke Test
         shell: pwsh
         run: |
           $vbox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
-          if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
+          if (-not (Test-Path $vbox)) {
+            choco install virtualbox -y --no-progress | Out-Null
+            if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
+          }
 
-          $vhdxPath = "D:\work\vm\golden-19044.vhdx"
-          $vmName = "WinSlimGolden"
+          $batchId = "${{ matrix.batch }}"
+          $diffPath = "D:\work\vm\batch-$batchId.vhdx"
+          $vmName = "WinSlimBatch-$batchId"
 
           & $vbox unregistervm $vmName --delete 2>$null
           & $vbox createvm --name $vmName --ostype "Windows10_64" --register
           & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
           & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
-          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$vhdxPath"
+          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$diffPath"
 
-          Write-Host "Starting VirtualBox VM ($vmName) for initial OOBE boot..."
+          Write-Host "Starting VirtualBox VM ($vmName) for batch '$batchId'..."
           & $vbox startvm $vmName --type headless
 
-          $deadline = (Get-Date).AddMinutes(12)
+          $deadline = (Get-Date).AddMinutes(10)
           while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 10
             $info = & $vbox showvminfo $vmName --machinereadable
             if ($info -match 'VMState="poweroff"') {
-              Write-Host "Golden VHDX VM powered off cleanly."
+              Write-Host "Batch VM '$vmName' powered off cleanly."
               break
             }
           }
 
           $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
           if ($finalState -notmatch 'VMState="poweroff"') {
-            & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-screen.png" 2>$null
+            & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-$batchId.png" 2>$null
             & $vbox controlvm $vmName poweroff 2>$null
+            Start-Sleep -Seconds 3
+            & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none 2>$null
+            & $vbox closemedium disk "$diffPath" 2>$null
             & $vbox unregistervm $vmName --delete 2>$null
-            throw "Golden VHDX initial OOBE boot timed out after 12 minutes ($finalState)."
+            "### Batch Result: ``$batchId`` -> TIMEOUT (Boot Hang / BSOD)" >> $env:GITHUB_STEP_SUMMARY
+            throw "Batch '$batchId' timed out after 10 minutes ($finalState)."
           }
 
-          # Unregister VM without deleting the golden-19044.vhdx file
           & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
-          & $vbox unregistervm $vmName
+          & $vbox closemedium disk "$diffPath"
+          & $vbox unregistervm $vmName --delete
 
-          $disk = Mount-VHD -Path $vhdxPath -Passthru
+          $disk = Mount-VHD -Path $diffPath -Passthru
           try {
             $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
             $resFile = "$($osPart.DriveLetter):\test-result.txt"
-            if (-not (Test-Path $resFile)) { throw "Golden VHDX did not produce test-result.txt during initial boot." }
-            $res = (Get-Content $resFile -Raw).Trim()
-            if ($res -ne "PASS") { throw "Golden VHDX initial boot failed: $res" }
-            Remove-Item -Path $resFile -Force -ErrorAction SilentlyContinue
-            Write-Host "Golden VHDX OOBE & baseline smoke test PASSED."
+
+            if (-not (Test-Path $resFile)) {
+              "### Batch Result: ``$batchId`` -> FAIL (No test-result.txt written)" >> $env:GITHUB_STEP_SUMMARY
+              throw "Batch '$batchId' booted/exited without writing test-result.txt."
+            }
+
+            $resultText = (Get-Content $resFile -Raw).Trim()
+            if ($resultText -eq "PASS") {
+              "### Batch Result: ``$batchId`` -> PASS" >> $env:GITHUB_STEP_SUMMARY
+              Write-Host "[PASS] Batch '$batchId' booted and passed all smoke tests."
+            } else {
+              "### Batch Result: ``$batchId`` -> FAIL`n``````text`n$resultText`n``````" >> $env:GITHUB_STEP_SUMMARY
+              throw "Batch '$batchId' failed smoke tests:`n$resultText"
+            }
           }
           finally {
-            Dismount-VHD -Path $vhdxPath
+            Dismount-VHD -Path $diffPath
           }
 
-
+      - name: Upload Batch Timeout Screenshot on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vbox-timeout-${{ matrix.batch }}
+          path: D:\work\vm\timeout-${{ matrix.batch }}.png
+          if-no-files-found: ignore
