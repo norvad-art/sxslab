@@ -1,0 +1,44 @@
+name: CI - Build & Verify .NET Engine
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/**'
+      - '.github/workflows/ci-build-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-check:
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore & Publish WinSlim.Cli (x64)
+        shell: pwsh
+        run: |
+          dotnet publish "$env:GITHUB_WORKSPACE\src\WinSlim.Cli\WinSlim.Cli.csproj" `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -o "$env:RUNNER_TEMP\winslim-bin"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
+
+      - name: Smoke Check CLI Help Output
+        shell: pwsh
+        run: |
+          $output = & "$env:RUNNER_TEMP\winslim-bin\WinSlim.Cli.exe" 2>&1
+          Write-Host ($output -join "`n")
+          if (-not ($output -match "WinSlim.Cli Commands:")) {
+            throw "WinSlim.Cli.exe did not print expected usage help."
+          }
