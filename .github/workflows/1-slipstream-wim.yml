@@ -111,14 +111,46 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "DISM trim failed." }
           Remove-Item -Path "D:\work\sources" -Recurse -Force
 
+          # Expand .msu to separate SSU cab from LCU cab (prevents pending servicing stack failure)
+          $msuExpanded = "D:\work\updates\expanded"
+          New-Item -ItemType Directory -Path $msuExpanded -Force | Out-Null
+          if ($env:LCU_PATH -match '\.msu$') {
+            Write-Host "Expanding MSU package to extract SSU and LCU CABs..."
+            expand.exe -F:* "$env:LCU_PATH" "$msuExpanded" | Out-Null
+            $ssuCabs = Get-ChildItem -Path $msuExpanded -Filter "SSU-*.cab"
+            $lcuCabs = Get-ChildItem -Path $msuExpanded -Filter "Windows10.0-*.cab" | Where-Object { $_.Name -notmatch '^SSU-' }
+          } else {
+            $ssuCabs = @()
+            $lcuCabs = @(Get-Item "$env:LCU_PATH")
+          }
+
           Write-Host "Mounting trimmed install.wim (Index 1)..."
           dism.exe /English /Mount-Wim /WimFile:"$trimmedWim" /Index:1 /MountDir:"D:\work\mount"
           if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim." }
 
           try {
-            Write-Host "Slipstreaming LCU ($env:LCU_PATH)..."
-            dism.exe /English /Image:"D:\work\mount" /Add-Package /PackagePath:"$env:LCU_PATH"
-            if ($LASTEXITCODE -ne 0) { throw "DISM Add-Package failed." }
+            # 1. Install SSU CAB first if present
+            foreach ($ssu in $ssuCabs) {
+              Write-Host "Installing Servicing Stack Update: $($ssu.Name)..."
+              dism.exe /English /Image:"D:\work\mount" /Add-Package /PackagePath:"$($ssu.FullName)"
+              if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+                throw "DISM SSU Add-Package failed with exit code $LASTEXITCODE."
+              }
+            }
+
+            # 2. Install LCU CAB(s) (or original MSU if no inner CABs found) with automatic retry
+            $targets = if ($lcuCabs.Count -gt 0) { $lcuCabs } else { @(Get-Item "$env:LCU_PATH") }
+            foreach ($pkg in $targets) {
+              Write-Host "Installing LCU package: $($pkg.Name)..."
+              dism.exe /English /Image:"D:\work\mount" /Add-Package /PackagePath:"$($pkg.FullName)"
+              if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+                Write-Warning "DISM returned exit code $LASTEXITCODE (pending servicing update). Retrying $($pkg.Name)..."
+                dism.exe /English /Image:"D:\work\mount" /Add-Package /PackagePath:"$($pkg.FullName)"
+                if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
+                  throw "DISM Add-Package failed after retry with exit code $LASTEXITCODE."
+                }
+              }
+            }
 
             Write-Host "Running /StartComponentCleanup /ResetBase..."
             dism.exe /English /Image:"D:\work\mount" /Cleanup-Image /StartComponentCleanup /ResetBase
