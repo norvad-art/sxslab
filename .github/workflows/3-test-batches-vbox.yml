@@ -1,0 +1,331 @@
+name: 3 - Test Non-DISM Removal Batches (Vbox)
+
+on:
+  workflow_dispatch:
+    inputs:
+      wim_run_id:
+        description: Workflow 1 Run ID that produced updated-iot-wim
+        required: true
+      db_run_id:
+        description: Workflow 2 Run ID that produced compiled-build-db
+        required: true
+      include_unclassified:
+        description: Also test unclassified non-DISM packages as a separate batch
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare-golden-vhdx:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    outputs:
+      batches: ${{ steps.make-batches.outputs.batches }}
+
+    steps:
+      - name: Disable Defender & Enable Long Paths
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -Type DWord -Force
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\work" -ErrorAction SilentlyContinue
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download updated-iot-wim Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: updated-iot-wim
+          path: D:\work\wim
+          run-id: ${{ github.event.inputs.wim_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download compiled-build-db Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-build-db
+          path: D:\work\db
+          run-id: ${{ github.event.inputs.db_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install QEMU & Create Golden VHDX from install.wim
+        shell: pwsh
+        run: |
+          foreach ($d in @("D:\work\vm", "D:\work\batches", "D:\work\out")) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          Write-Host "Installing QEMU..."
+          choco install qemu -y --no-progress | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install QEMU." }
+
+          $wimPath = "D:\work\wim\install.wim"
+          $vhdxPath = "D:\work\vm\golden-19044.vhdx"
+          if (-not (Test-Path $wimPath)) { throw "install.wim not found." }
+
+          Write-Host "Creating 20GB GPT Dynamic VHDX..."
+          $vhd = New-VHD -Path $vhdxPath -SizeBytes 20GB -Dynamic | Mount-VHD -Passthru
+          $disk = $vhd | Initialize-Disk -PartitionStyle GPT -PassThru
+
+          try {
+            $efi = New-Partition -DiskNumber $disk.Number -Size 100MB -GptType "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}" -AssignDriveLetter
+            Format-Volume -DriveLetter $efi.DriveLetter -FileSystem FAT32 -NewFileSystemLabel "SYSTEM" -Confirm:$false | Out-Null
+
+            $os = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+            Format-Volume -DriveLetter $os.DriveLetter -FileSystem NTFS -NewFileSystemLabel "Windows" -Confirm:$false | Out-Null
+
+            $osDrive = "$($os.DriveLetter):"
+            $efiDrive = "$($efi.DriveLetter):"
+
+            Write-Host "Applying install.wim to $osDrive..."
+            dism.exe /English /Apply-Image /ImageFile:"$wimPath" /Index:1 /ApplyDir:"$osDrive\"
+            if ($LASTEXITCODE -ne 0) { throw "DISM Apply-Image failed." }
+
+            Write-Host "Writing UEFI boot files to $efiDrive..."
+            bcdboot.exe "$osDrive\Windows" /s "$efiDrive" /f UEFI
+            if ($LASTEXITCODE -ne 0) { throw "bcdboot failed." }
+
+            New-Item -ItemType Directory -Path "$osDrive\Windows\Panther" -Force | Out-Null
+            New-Item -ItemType Directory -Path "$osDrive\Windows\Setup\Scripts" -Force | Out-Null
+
+            Copy-Item "$env:GITHUB_WORKSPACE\templates\autounattend.xml" "$osDrive\Windows\Panther\unattend.xml" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\templates\SetupComplete.cmd" "$osDrive\Windows\Setup\Scripts\SetupComplete.cmd" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\tests\vm-smoke-test.ps1" "$osDrive\smoke-test.ps1" -Force
+            "INIT" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
+          }
+          finally {
+            Dismount-VHD -Path $vhdxPath
+          }
+          
+      - name: Boot Golden VHDX Once in QEMU to Complete First-Boot OOBE
+        shell: pwsh
+        run: |
+          $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
+          $vhdxPath = "D:\work\vm\golden-19044.vhdx"
+
+          if (-not (Test-Path $qemu)) { throw "qemu-system-x86_64.exe not found." }
+
+          $ovmfFile = Get-ChildItem -Path "C:\Program Files\qemu" -Filter "edk2-x86_64-code.fd" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ovmfFile) { throw "OVMF UEFI firmware (edk2-x86_64-code.fd) not found under C:\Program Files\qemu." }
+          $ovmf = $ovmfFile.FullName
+
+          $accel = if ((Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue).State -eq "Enabled") {
+            "whpx,kernel-irqchip=off"
+          } else {
+            "tcg,thread=multi"
+          }
+          Write-Host "Booting Golden VHDX with QEMU accel=$accel using firmware $ovmf..."
+
+          $proc = Start-Process -FilePath $qemu -PassThru -NoNewWindow -ArgumentList @(
+            "-machine", "q35,accel=$accel",
+            "-cpu", "max",
+            "-m", "4096",
+            "-smp", "4",
+            "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
+            "-drive", "file=$vhdxPath,if=none,id=hd0,format=vhdx",
+            "-device", "ide-hd,drive=hd0,bus=ide.0",
+            "-display", "none",
+            "-no-reboot"
+          )
+
+          if (-not $proc.WaitForExit(1800000)) {
+            $proc.Kill()
+            throw "Golden VHDX initial OOBE boot timed out after 30 minutes."
+          }
+
+          # Verify OOBE smoke test passed and clean up result file before freezing Golden VHDX
+          $disk = Mount-VHD -Path $vhdxPath -Passthru
+          try {
+            $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+            $resFile = "$($osPart.DriveLetter):\test-result.txt"
+            if (-not (Test-Path $resFile)) { throw "Golden VHDX did not produce test-result.txt during initial boot." }
+            $res = (Get-Content $resFile -Raw).Trim()
+            if ($res -ne "PASS") { throw "Golden VHDX initial boot failed: $res" }
+            Remove-Item -Path $resFile -Force -ErrorAction SilentlyContinue
+            Write-Host "Golden VHDX OOBE & baseline smoke test PASSED."
+          }
+          finally {
+            Dismount-VHD -Path $vhdxPath
+          }
+
+      - name: Generate Non-DISM Test Batches
+        id: make-batches
+        shell: pwsh
+        run: |
+          $catalog = Get-Content "D:\work\db\non-dism-packages.json" | ConvertFrom-Json
+          $includeUnclassified = "${{ github.event.inputs.include_unclassified }}" -eq "true"
+
+          $groups = $catalog | Where-Object {
+            $includeUnclassified -or ($_.ruleId -ne "unclassified")
+          } | Group-Object -Property ruleId
+
+          $batchNames = New-Object System.Collections.Generic.List[string]
+          foreach ($g in $groups) {
+            $batchId = $g.Name
+            $pkgList = @($g.Group | ForEach-Object { $_.packageName })
+            $batchObj = [ordered]@{
+              batchId = $batchId
+              packages = $pkgList
+            }
+            $batchObj | ConvertTo-Json -Depth 4 | Set-Content -Path "D:\work\batches\$batchId.json" -Encoding UTF8
+            $batchNames.Add($batchId)
+          }
+
+          $jsonMatrix = ConvertTo-Json -InputObject @($batchNames) -Compress
+          Write-Host "Generated batches: $jsonMatrix"
+          "batches=$jsonMatrix" >> $env:GITHUB_OUTPUT
+
+      - name: Upload Golden VHDX & Batches Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-vhdx-bundle
+          path: |
+            D:\work\vm\golden-19044.vhdx
+            D:\work\batches\*.json
+          retention-days: 3
+          compression-level: 0
+
+  test-batch:
+    needs: prepare-golden-vhdx
+    if: ${{ needs.prepare-golden-vhdx.outputs.batches != '[]' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: ${{ fromJson(needs.prepare-golden-vhdx.outputs.batches) }}
+
+    steps:
+      - name: Disable Defender & Enable Long Paths
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -Type DWord -Force
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\work" -ErrorAction SilentlyContinue
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build WinSlim.Cli (.NET 8)
+        shell: pwsh
+        run: |
+          foreach ($d in @("D:\work\vm", "D:\work\db", "D:\work\bin", "D:\work\batches")) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          dotnet publish "$env:GITHUB_WORKSPACE\src\WinSlim.Cli\WinSlim.Cli.csproj" `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -o "D:\work\bin"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
+
+          choco install qemu -y --no-progress | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install QEMU." }
+
+      - name: Download compiled-build-db Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-build-db
+          path: D:\work\db
+          run-id: ${{ github.event.inputs.db_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download Golden VHDX & Batch Definition
+        uses: actions/download-artifact@v4
+        with:
+          name: golden-vhdx-bundle
+          path: D:\work\vm
+
+      - name: Create Differencing Disk & Run Surgical Removal
+        shell: pwsh
+        run: |
+          $batchId = "${{ matrix.batch }}"
+          $goldenPath = "D:\work\vm\golden-19044.vhdx"
+          $diffPath = "D:\work\vm\batch-$batchId.vhdx"
+          $batchJson = "D:\work\vm\$batchId.json"
+
+          New-VHD -Path $diffPath -ParentPath $goldenPath -Differencing | Out-Null
+          $disk = Mount-VHD -Path $diffPath -Passthru
+
+          try {
+            $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+            if (-not $osPart) { throw "Could not detect OS partition drive letter on differencing VHDX." }
+            $osDrive = "$($osPart.DriveLetter):"
+
+            Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
+            & "D:\work\bin\WinSlim.Cli.exe" strip `
+              "$osDrive\" `
+              "D:\work\db\compiled-19044.db" `
+              "$batchJson"
+            if ($LASTEXITCODE -ne 0) { throw "WinSlim.Cli.exe strip failed for batch $batchId." }
+
+            Copy-Item "$env:GITHUB_WORKSPACE\tests\vm-smoke-test.ps1" "$osDrive\smoke-test.ps1" -Force
+            "TEST" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
+          }
+          finally {
+            Dismount-VHD -Path $diffPath
+          }
+
+       - name: Boot Golden VHDX Once in VirtualBox to Complete First-Boot OOBE
+        shell: pwsh
+        run: |
+          $vbox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+          if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
+
+          $vhdxPath = "D:\work\vm\golden-19044.vhdx"
+          $vmName = "WinSlimGolden"
+
+          & $vbox unregistervm $vmName --delete 2>$null
+          & $vbox createvm --name $vmName --ostype "Windows10_64" --register
+          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
+          & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
+          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$vhdxPath"
+
+          Write-Host "Starting VirtualBox VM ($vmName) for initial OOBE boot..."
+          & $vbox startvm $vmName --type headless
+
+          $deadline = (Get-Date).AddMinutes(12)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 10
+            $info = & $vbox showvminfo $vmName --machinereadable
+            if ($info -match 'VMState="poweroff"') {
+              Write-Host "Golden VHDX VM powered off cleanly."
+              break
+            }
+          }
+
+          $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
+          if ($finalState -notmatch 'VMState="poweroff"') {
+            & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-screen.png" 2>$null
+            & $vbox controlvm $vmName poweroff 2>$null
+            & $vbox unregistervm $vmName --delete 2>$null
+            throw "Golden VHDX initial OOBE boot timed out after 12 minutes ($finalState)."
+          }
+
+          # Unregister VM without deleting the golden-19044.vhdx file
+          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
+          & $vbox unregistervm $vmName
+
+          $disk = Mount-VHD -Path $vhdxPath -Passthru
+          try {
+            $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+            $resFile = "$($osPart.DriveLetter):\test-result.txt"
+            if (-not (Test-Path $resFile)) { throw "Golden VHDX did not produce test-result.txt during initial boot." }
+            $res = (Get-Content $resFile -Raw).Trim()
+            if ($res -ne "PASS") { throw "Golden VHDX initial boot failed: $res" }
+            Remove-Item -Path $resFile -Force -ErrorAction SilentlyContinue
+            Write-Host "Golden VHDX OOBE & baseline smoke test PASSED."
+          }
+          finally {
+            Dismount-VHD -Path $vhdxPath
+          }
+
+          
