@@ -1,0 +1,325 @@
+name: 3 - Test Removal Batches in Hyper-V
+
+on:
+  workflow_dispatch:
+    inputs:
+      wim_run_id:
+        description: Workflow 1 Run ID that produced updated-iot-wim
+        required: true
+      db_run_id:
+        description: Workflow 2 Run ID that produced compiled-build-db
+        required: true
+      include_unclassified:
+        description: Include unclassified non-DISM packages in batch testing
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare-golden-vhdx:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      batches: ${{ steps.gen-batches.outputs.batches }}
+
+    steps:
+      - name: Disable Defender & Enable Long Paths
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -Type DWord -Force
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\work" -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\vm" -ErrorAction SilentlyContinue
+
+      - name: Verify Nested Virtualization & Hyper-V Support
+        shell: pwsh
+        run: |
+          $hvFeature = Get-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -ErrorAction SilentlyContinue
+          if (-not $hvFeature -or $hvFeature.State -ne "Enabled") {
+            Write-Host "Enabling Hyper-V feature on runner..."
+            Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V-All -NoRestart -ErrorAction Stop | Out-Null
+          }
+          Import-Module Hyper-V -ErrorAction SilentlyContinue
+          if (-not (Get-Command New-VHD -ErrorAction SilentlyContinue)) {
+            throw "Hyper-V cmdlets (New-VHD) are unavailable on this runner without a host reboot. Switch to a nested-virt enabled runner or self-hosted Hyper-V runner."
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download updated-iot-wim Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: updated-iot-wim
+          path: D:\work\wim
+          run-id: ${{ github.event.inputs.wim_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download compiled-build-db Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-build-db
+          path: D:\work\db
+          run-id: ${{ github.event.inputs.db_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate Non-DISM Removal Batches
+        id: gen-batches
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "D:\work\batches" -Force | Out-Null
+          $catalog = Get-Content "D:\work\db\non-dism-packages.json" | ConvertFrom-Json
+          $includeUnclassified = "${{ github.event.inputs.include_unclassified }}" -eq "true"
+
+          if (-not $includeUnclassified) {
+            $catalog = $catalog | Where-Object { $_.ruleId -ne "unclassified" }
+          }
+
+          $grouped = $catalog | Group-Object -Property ruleId
+          $batchList = New-Object System.Collections.Generic.List[object]
+
+          foreach ($grp in $grouped) {
+            $batchId = $grp.Name
+            $batchFile = "D:\work\batches\$batchId.json"
+            $payload = [ordered]@{
+              batchId = $batchId
+              packages = @($grp.Group | ForEach-Object { $_.packageName })
+            }
+            $payload | ConvertTo-Json -Depth 4 | Set-Content -Path $batchFile -Encoding UTF8
+            $batchList.Add([ordered]@{
+              id = $batchId
+              count = $grp.Count
+            })
+          }
+
+          if ($batchList.Count -eq 0) {
+            throw "No removable non-DISM batches found in non-dism-packages.json."
+          }
+
+          $matrixJson = @{ include = $batchList } | ConvertTo-Json -Compress -Depth 4
+          "batches=$matrixJson" >> $env:GITHUB_OUTPUT
+          Write-Host "Generated $($batchList.Count) test batches: $matrixJson"
+
+      - name: Build & Initialize Golden VHDX from install.wim
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path "D:\vm" -Force | Out-Null
+          $wimPath = "D:\work\wim\install.wim"
+          $goldenPath = "D:\vm\golden-19044.vhdx"
+
+          if (-not (Test-Path $wimPath)) { throw "install.wim not found." }
+
+          Write-Host "Creating 20GB dynamic VHDX..."
+          $vhd = New-VHD -Path $goldenPath -SizeBytes 20GB -Dynamic | Mount-VHD -Passthru
+          $diskNum = $vhd.DiskNumber
+
+          try {
+            Initialize-Disk -Number $diskNum -PartitionStyle GPT | Out-Null
+
+            $efiPart = New-Partition -DiskNumber $diskNum -Size 100MB -GptType "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}" -AssignDriveLetter
+            Format-Volume -DriveLetter $efiPart.DriveLetter -FileSystem FAT32 -NewFileSystemLabel "SYSTEM" -Confirm:$false | Out-Null
+
+            $osPart = New-Partition -DiskNumber $diskNum -UseMaximumSize -AssignDriveLetter
+            Format-Volume -DriveLetter $osPart.DriveLetter -FileSystem NTFS -NewFileSystemLabel "Windows" -Confirm:$false | Out-Null
+
+            $efiDrive = "$($efiPart.DriveLetter):"
+            $osDrive = "$($osPart.DriveLetter):"
+
+            Write-Host "Applying install.wim to $osDrive..."
+            dism.exe /English /Apply-Image /ImageFile:"$wimPath" /Index:1 /ApplyDir:"$osDrive\"
+            if ($LASTEXITCODE -ne 0) { throw "DISM Apply-Image failed." }
+
+            Write-Host "Writing UEFI boot files to $efiDrive..."
+            bcdboot.exe "$osDrive\Windows" /s "$efiDrive" /f UEFI
+            if ($LASTEXITCODE -ne 0) { throw "bcdboot failed." }
+
+            New-Item -ItemType Directory -Path "$osDrive\Windows\Panther" -Force | Out-Null
+            New-Item -ItemType Directory -Path "$osDrive\Windows\Setup\Scripts" -Force | Out-Null
+
+            Copy-Item "$env:GITHUB_WORKSPACE\templates\autounattend.xml" "$osDrive\Windows\Panther\unattend.xml" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\templates\SetupComplete.cmd" "$osDrive\Windows\Setup\Scripts\SetupComplete.cmd" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\tests\vm-smoke-test.ps1" "$osDrive\smoke-test.ps1" -Force
+            "init" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII
+          }
+          finally {
+            Dismount-VHD -Path $goldenPath
+          }
+
+          Write-Host "Booting Golden VHDX once in Hyper-V to complete first-boot OOBE..."
+          $vmName = "WinSlim-Golden-Init"
+          New-VM -Name $vmName -MemoryStartupBytes 4GB -Generation 2 -VHDPath $goldenPath | Out-Null
+          Set-VMProcessor -VMName $vmName -Count 2
+          Set-VMFirmware -VMName $vmName -EnableSecureBoot Off
+          Start-VM -Name $vmName
+
+          $deadline = (Get-Date).AddMinutes(15)
+          while ((Get-VM -Name $vmName).State -ne "Off") {
+            if ((Get-Date) -gt $deadline) {
+              Stop-VM -Name $vmName -TurnOff -Force -ErrorAction SilentlyContinue
+              throw "Golden VHDX timed out during first-boot OOBE initialization."
+            }
+            Start-Sleep -Seconds 5
+          }
+
+          Remove-VM -Name $vmName -Force
+
+          # Verify initial OOBE boot succeeded cleanly
+          $vhdCheck = Mount-VHD -Path $goldenPath -Passthru
+          try {
+            $osVol = Get-Partition -DiskNumber $vhdCheck.DiskNumber | Get-Volume | Where-Object { $_.FileSystemLabel -eq "Windows" }
+            $resFile = "$($osVol.DriveLetter):\test-result.txt"
+            if (-not (Test-Path $resFile)) {
+              throw "Golden VHDX did not produce test-result.txt during OOBE boot."
+            }
+            $status = (Get-Content $resFile | Select-Object -First 1).Trim()
+            Remove-Item $resFile -Force -ErrorAction SilentlyContinue
+            if ($status -ne "PASS") {
+              throw "Golden VHDX failed baseline health check: $(Get-Content $resFile -Raw)"
+            }
+            Write-Host "Golden VHDX baseline OOBE boot verified: PASS"
+          }
+          finally {
+            Dismount-VHD -Path $goldenPath
+          }
+
+      - name: Upload Golden VHDX & Batch Definitions
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-vhdx-and-batches
+          path: |
+            D:\vm\golden-19044.vhdx
+            D:\work\batches\*.json
+          retention-days: 3
+          compression-level: 0
+
+  test-batch:
+    needs: prepare-golden-vhdx
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare-golden-vhdx.outputs.batches) }}
+
+    steps:
+      - name: Disable Defender & Enable Long Paths
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -Type DWord -Force
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\work" -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\vm" -ErrorAction SilentlyContinue
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build WinSlim.Cli (.NET 8)
+        shell: pwsh
+        run: |
+          foreach ($d in @("D:\work\db", "D:\work\bin", "D:\vm")) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+          dotnet publish "$env:GITHUB_WORKSPACE\src\WinSlim.Cli\WinSlim.Cli.csproj" `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -o "D:\work\bin"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
+
+      - name: Download compiled-build-db Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: compiled-build-db
+          path: D:\work\db
+          run-id: ${{ github.event.inputs.db_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download Golden VHDX & Batches Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: golden-vhdx-and-batches
+          path: D:\vm
+
+      - name: Strip Differencing Disk & Run Hyper-V Smoke Test
+        shell: pwsh
+        run: |
+          $batchId = "${{ matrix.id }}"
+          $goldenPath = "D:\vm\golden-19044.vhdx"
+          $diffPath = "D:\vm\diff-$batchId.vhdx"
+          $batchJson = "D:\vm\$batchId.json"
+          $dbPath = "D:\work\db\compiled-19044.db"
+
+          Write-Host "Creating differencing VHDX for batch: $batchId..."
+          New-VHD -Path $diffPath -ParentPath $goldenPath -Differencing | Out-Null
+
+          $vhd = Mount-VHD -Path $diffPath -Passthru
+          $osDrive = $null
+          try {
+            $osVol = Get-Partition -DiskNumber $vhd.DiskNumber | Get-Volume | Where-Object { $_.FileSystemLabel -eq "Windows" }
+            if (-not $osVol) { throw "Could not locate Windows volume on mounted differencing disk." }
+            $osDrive = "$($osVol.DriveLetter):"
+
+            Write-Host "Running WinSlim.Cli.exe strip for batch $batchId on $osDrive..."
+            & "D:\work\bin\WinSlim.Cli.exe" strip "$osDrive\" "$dbPath" "$batchJson"
+            if ($LASTEXITCODE -ne 0) { throw "WinSlim.Cli.exe strip failed for batch $batchId." }
+
+            Copy-Item "$env:GITHUB_WORKSPACE\tests\vm-smoke-test.ps1" "$osDrive\smoke-test.ps1" -Force
+            "test" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII
+          }
+          finally {
+            Dismount-VHD -Path $diffPath
+          }
+
+          $vmName = "WinSlim-Test-$batchId"
+          New-VM -Name $vmName -MemoryStartupBytes 4GB -Generation 2 -VHDPath $diffPath | Out-Null
+          Set-VMProcessor -VMName $vmName -Count 2
+          Set-VMFirmware -VMName $vmName -EnableSecureBoot Off
+          Start-VM -Name $vmName
+
+          $deadline = (Get-Date).AddMinutes(8)
+          $timedOut = $false
+          while ((Get-VM -Name $vmName).State -ne "Off") {
+            if ((Get-Date) -gt $deadline) {
+              $timedOut = $true
+              Stop-VM -Name $vmName -TurnOff -Force -ErrorAction SilentlyContinue
+              break
+            }
+            Start-Sleep -Seconds 3
+          }
+
+          Remove-VM -Name $vmName -Force
+
+          if ($timedOut) {
+            "### Batch ``$batchId``: FAIL (Boot Timeout / Hang)" >> $env:GITHUB_STEP_SUMMARY
+            throw "Batch '$batchId' timed out waiting for VM shutdown (possible boot loop or BSOD)."
+          }
+
+          $vhdResult = Mount-VHD -Path $diffPath -Passthru
+          try {
+            $osVol = Get-Partition -DiskNumber $vhdResult.DiskNumber | Get-Volume | Where-Object { $_.FileSystemLabel -eq "Windows" }
+            $resFile = "$($osVol.DriveLetter):\test-result.txt"
+            if (-not (Test-Path $resFile)) {
+              "### Batch ``$batchId``: FAIL (No test-result.txt written)" >> $env:GITHUB_STEP_SUMMARY
+              throw "Batch '$batchId' powered off without writing test-result.txt."
+            }
+
+            $lines = Get-Content $resFile
+            $verdict = ($lines | Select-Object -First 1).Trim()
+            $details = ($lines | Select-Object -Skip 1) -join "; "
+
+            if ($verdict -eq "PASS") {
+              "### Batch ``$batchId`` (${{ matrix.count }} packages): PASS" >> $env:GITHUB_STEP_SUMMARY
+              Write-Host "[PASS] Batch '$batchId' passed all smoke tests."
+            } else {
+              "### Batch ``$batchId`` (${{ matrix.count }} packages): FAIL — $details" >> $env:GITHUB_STEP_SUMMARY
+              throw "Batch '$batchId' failed smoke test: $details"
+            }
+          }
+          finally {
+            Dismount-VHD -Path $diffPath
+          }
