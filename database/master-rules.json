@@ -1,0 +1,109 @@
+{
+  "schemaVersion": "1.0",
+  "targetBuild": "19044",
+  "rules": [
+    {
+      "id": "lock-servicing-stack",
+      "category": "CoreSystem",
+      "displayName": "Windows Servicing Stack & Cumulative Updates",
+      "locked": true,
+      "patterns": [
+        "Microsoft-Windows-ServicingStack-*",
+        "Package_for_RollupFix*",
+        "Package_for_DotNetRollup*",
+        "Package_for_KB*"
+      ]
+    },
+    {
+      "id": "lock-core-os",
+      "category": "CoreSystem",
+      "displayName": "Core Kernel, Shell, Activation, Update & OOBE",
+      "locked": true,
+      "patterns": [
+        "Microsoft-Windows-Foundation-Package*",
+        "Microsoft-Windows-EnterpriseS-SPP-Components*",
+        "Microsoft-Windows-Client-Desktop-Required-*",
+        "Microsoft-Windows-Shell-Wallpaper-Common*",
+        "Microsoft-Windows-Security-SPP-*",
+        "Microsoft-Windows-UpdateTargeting-*",
+        "Microsoft-Windows-CoreSystem-*"
+      ]
+    },
+    {
+      "id": "rem-defender",
+      "category": "Security",
+      "displayName": "Windows Defender Antivirus & SmartScreen",
+      "locked": false,
+      "patterns": [
+        "Windows-Defender-*",
+        "Microsoft-Windows-SenseClient-*",
+        "Microsoft-Windows-SmartScreen-*"
+      ]
+    },
+    {
+      "id": "rem-telemetry",
+      "category": "Privacy",
+      "displayName": "Connected User Experiences and Telemetry (DiagTrack)",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-DiagTrack-*",
+        "Microsoft-OneCore-AllowTelemetry-*",
+        "Microsoft-Windows-Unified-Telemetry-Client-*",
+        "Microsoft-Windows-ErrorReporting*"
+      ]
+    },
+    {
+      "id": "rem-edge-ie",
+      "category": "Browsers",
+      "displayName": "Microsoft Edge Legacy & Internet Explorer",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-InternetExplorer-*",
+        "Microsoft-Windows-Browser-Package*",
+        "Microsoft-Windows-MicrosoftEdge-*"
+      ]
+    },
+    {
+      "id": "rem-biometrics",
+      "category": "Hardware",
+      "displayName": "Windows Hello & Biometrics",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-BioEnrollment-*",
+        "Microsoft-Windows-Hello-*"
+      ]
+    },
+    {
+      "id": "rem-printing-fax",
+      "category": "Peripherals",
+      "displayName": "Core Printing, XPS & Fax Services",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-Printing-*",
+        "Microsoft-Windows-Fax-*",
+        "Microsoft-Windows-Xps-*"
+      ]
+    },
+    {
+      "id": "rem-speech-tablet",
+      "category": "Input",
+      "displayName": "Speech Recognition, Tablet PC & Handwriting",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-Speech-*",
+        "Microsoft-Windows-TabletPC-*",
+        "Microsoft-Windows-Handwriting-*"
+      ]
+    },
+    {
+      "id": "rem-hyperv-rdp",
+      "category": "Virtualization",
+      "displayName": "Hyper-V Guest Integration & Remote Desktop",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Hyper-V-*",
+        "Microsoft-Windows-RemoteDesktop-*"
+      ]
+    }
+  ]
+}
