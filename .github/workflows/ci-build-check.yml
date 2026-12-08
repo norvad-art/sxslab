@@ -38,3 +38,4 @@ jobs:
           if (-not ($output -match "WinSlim.Cli Commands:")) {
             throw "WinSlim.Cli.exe did not print expected usage help."
           }
+          exit 0
