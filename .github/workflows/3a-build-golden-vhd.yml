@@ -1,0 +1,163 @@
+name: 3A - Build Golden VHD (VirtualBox)
+
+on:
+  workflow_dispatch:
+    inputs:
+      wim_run_id:
+        description: Workflow 1 Run ID that produced updated-iot-wim
+        required: true
+      retention_days:
+        description: Days to keep the reusable Golden VHD artifact
+        required: false
+        default: '14'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-golden-vhd:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Disable Defender & Enable Long Paths
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -Type DWord -Force
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\work" -ErrorAction SilentlyContinue
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download updated-iot-wim Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: updated-iot-wim
+          path: D:\work\wim
+          run-id: ${{ github.event.inputs.wim_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create Golden VHD from install.wim
+        shell: pwsh
+        run: |
+          foreach ($d in @("D:\work\vm", "D:\work\out")) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          $wimPath = "D:\work\wim\install.wim"
+          $vhdPath = "D:\work\vm\golden-19044.vhd"
+          if (-not (Test-Path $wimPath)) { throw "install.wim not found." }
+
+          Write-Host "Creating 20GB GPT Dynamic VHD..."
+          $vhd = New-VHD -Path $vhdPath -SizeBytes 20GB -Dynamic | Mount-VHD -Passthru
+          $disk = $vhd | Initialize-Disk -PartitionStyle GPT -PassThru
+
+          try {
+            $efi = New-Partition -DiskNumber $disk.Number -Size 100MB -GptType "{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}" -AssignDriveLetter
+            Format-Volume -DriveLetter $efi.DriveLetter -FileSystem FAT32 -NewFileSystemLabel "SYSTEM" -Confirm:$false | Out-Null
+
+            $os = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+            Format-Volume -DriveLetter $os.DriveLetter -FileSystem NTFS -NewFileSystemLabel "Windows" -Confirm:$false | Out-Null
+
+            $osDrive = "$($os.DriveLetter):"
+            $efiDrive = "$($efi.DriveLetter):"
+
+            Write-Host "Applying install.wim to $osDrive..."
+            dism.exe /English /Apply-Image /ImageFile:"$wimPath" /Index:1 /ApplyDir:"$osDrive\"
+            if ($LASTEXITCODE -ne 0) { throw "DISM Apply-Image failed." }
+
+            Write-Host "Writing UEFI boot files to $efiDrive..."
+            bcdboot.exe "$osDrive\Windows" /s "$efiDrive" /f UEFI
+            if ($LASTEXITCODE -ne 0) { throw "bcdboot failed." }
+
+            New-Item -ItemType Directory -Path "$osDrive\Windows\Panther" -Force | Out-Null
+            New-Item -ItemType Directory -Path "$osDrive\Windows\Setup\Scripts" -Force | Out-Null
+
+            Copy-Item "$env:GITHUB_WORKSPACE\templates\autounattend.xml" "$osDrive\Windows\Panther\unattend.xml" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\templates\SetupComplete.cmd" "$osDrive\Windows\Setup\Scripts\SetupComplete.cmd" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\tests\vm-smoke-test.ps1" "$osDrive\smoke-test.ps1" -Force
+            "INIT" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
+          }
+          finally {
+            Dismount-VHD -Path $vhdPath
+          }
+
+      - name: Boot Golden VHD Once in VirtualBox to Complete First-Boot OOBE
+        shell: pwsh
+        run: |
+          $vbox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+          if (-not (Test-Path $vbox)) {
+            choco install virtualbox -y --no-progress | Out-Null
+            if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
+          }
+
+          $vhdPath = "D:\work\vm\golden-19044.vhd"
+          $vmName = "WinSlimGolden"
+
+          & $vbox unregistervm $vmName --delete 2>$null
+          & $vbox createvm --name $vmName --ostype "Windows10_64" --register
+          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --paravirtprovider hyperv --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
+          & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
+          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$vhdPath"
+          if ($LASTEXITCODE -ne 0) { throw "VBoxManage storageattach failed." }
+
+          Write-Host "Starting VirtualBox VM ($vmName) for initial OOBE boot..."
+          & $vbox startvm $vmName --type headless
+
+          $deadline = (Get-Date).AddMinutes(12)
+          while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 10
+            $info = & $vbox showvminfo $vmName --machinereadable
+            if ($info -match 'VMState="poweroff"') {
+              Write-Host "Golden VHD VM powered off cleanly."
+              break
+            }
+          }
+
+          $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
+          if ($finalState -notmatch 'VMState="poweroff"') {
+            & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-screen.png" 2>$null
+            & $vbox controlvm $vmName poweroff 2>$null
+            Start-Sleep -Seconds 3
+            & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none 2>$null
+            & $vbox closemedium disk "$vhdPath" 2>$null
+            & $vbox unregistervm $vmName --delete 2>$null
+            throw "Golden VHD initial OOBE boot timed out after 12 minutes ($finalState)."
+          }
+
+          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
+          & $vbox closemedium disk "$vhdPath"
+          & $vbox unregistervm $vmName --delete
+
+          $disk = Mount-VHD -Path $vhdPath -Passthru
+          try {
+            $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+            $resFile = "$($osPart.DriveLetter):\test-result.txt"
+            if (-not (Test-Path $resFile)) { throw "Golden VHD did not produce test-result.txt during initial boot." }
+            $res = (Get-Content $resFile -Raw).Trim()
+            if ($res -ne "PASS") { throw "Golden VHD initial boot failed: $res" }
+            Remove-Item -Path $resFile -Force -ErrorAction SilentlyContinue
+            Write-Host "Golden VHD OOBE & baseline smoke test PASSED."
+          }
+          finally {
+            Dismount-VHD -Path $vhdPath
+          }
+
+      - name: Upload VirtualBox Timeout Screenshot on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vbox-timeout-debug
+          path: D:\work\vm\timeout-screen.png
+          if-no-files-found: ignore
+
+      - name: Upload Reusable Golden VHD Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-vhd-image
+          path: D:\work\vm\golden-19044.vhd
+          retention-days: ${{ fromJSON(github.event.inputs.retention_days) }}
+          compression-level: 0
