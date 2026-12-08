@@ -102,23 +102,25 @@ jobs:
           finally {
             Dismount-VHD -Path $vhdxPath
           }
-
+          
       - name: Boot Golden VHDX Once in QEMU to Complete First-Boot OOBE
         shell: pwsh
         run: |
           $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
-          $ovmf = "C:\Program Files\qemu\share\edk2-x86_64-code.fd"
           $vhdxPath = "D:\work\vm\golden-19044.vhdx"
 
           if (-not (Test-Path $qemu)) { throw "qemu-system-x86_64.exe not found." }
-          if (-not (Test-Path $ovmf)) { throw "OVMF UEFI firmware not found at $ovmf" }
+
+          $ovmfFile = Get-ChildItem -Path "C:\Program Files\qemu" -Filter "edk2-x86_64-code.fd" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ovmfFile) { throw "OVMF UEFI firmware (edk2-x86_64-code.fd) not found under C:\Program Files\qemu." }
+          $ovmf = $ovmfFile.FullName
 
           $accel = if ((Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue).State -eq "Enabled") {
             "whpx,kernel-irqchip=off"
           } else {
             "tcg,thread=multi"
           }
-          Write-Host "Booting Golden VHDX with QEMU accel=$accel..."
+          Write-Host "Booting Golden VHDX with QEMU accel=$accel using firmware $ovmf..."
 
           $proc = Start-Process -FilePath $qemu -PassThru -NoNewWindow -ArgumentList @(
             "-machine", "q35,accel=$accel",
@@ -126,7 +128,8 @@ jobs:
             "-m", "4096",
             "-smp", "4",
             "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
-            "-drive", "file=$vhdxPath,if=ide,format=vhdx",
+            "-drive", "file=$vhdxPath,if=none,id=hd0,format=vhdx",
+            "-device", "ide-hd,drive=hd0,bus=ide.0",
             "-display", "none",
             "-no-reboot"
           )
@@ -277,7 +280,12 @@ jobs:
           $batchId = "${{ matrix.batch }}"
           $diffPath = "D:\work\vm\batch-$batchId.vhdx"
           $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
-          $ovmf = "C:\Program Files\qemu\share\edk2-x86_64-code.fd"
+
+          if (-not (Test-Path $qemu)) { throw "qemu-system-x86_64.exe not found." }
+
+          $ovmfFile = Get-ChildItem -Path "C:\Program Files\qemu" -Filter "edk2-x86_64-code.fd" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $ovmfFile) { throw "OVMF UEFI firmware (edk2-x86_64-code.fd) not found under C:\Program Files\qemu." }
+          $ovmf = $ovmfFile.FullName
 
           $accel = if ((Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue).State -eq "Enabled") {
             "whpx,kernel-irqchip=off"
@@ -285,14 +293,15 @@ jobs:
             "tcg,thread=multi"
           }
 
-          Write-Host "Booting batch '$batchId' in QEMU (accel=$accel)..."
+          Write-Host "Booting batch '$batchId' in QEMU (accel=$accel) using firmware $ovmf..."
           $proc = Start-Process -FilePath $qemu -PassThru -NoNewWindow -ArgumentList @(
             "-machine", "q35,accel=$accel",
             "-cpu", "max",
             "-m", "4096",
             "-smp", "4",
             "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
-            "-drive", "file=$diffPath,if=ide,format=vhdx",
+            "-drive", "file=$diffPath,if=none,id=hd0,format=vhdx",
+            "-device", "ide-hd,drive=hd0,bus=ide.0",
             "-display", "none",
             "-no-reboot"
           )
@@ -322,6 +331,10 @@ jobs:
               throw "Batch '$batchId' failed smoke tests:`n$resultText"
             }
           }
+          finally {
+            Dismount-VHD -Path $diffPath
+          }
+
           finally {
             Dismount-VHD -Path $diffPath
           }
