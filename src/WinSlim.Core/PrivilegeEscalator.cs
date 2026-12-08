@@ -100,7 +100,7 @@ public static class PrivilegeEscalator
     {
         public int PrivilegeCount;
         public LUID Luid;
-        public int Attributes;
+        public uint Attributes;
     }
 
     [StructLayout(LayoutKind.Sequential)]
