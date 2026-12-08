@@ -274,14 +274,13 @@ jobs:
             Dismount-VHD -Path $diffPath
           }
 
-      - name: Boot Differencing VHDX in QEMU & Evaluate Smoke Test
+      - name: Boot Golden VHDX Once in QEMU to Complete First-Boot OOBE
         shell: pwsh
         run: |
-          $batchId = "${{ matrix.batch }}"
-          $diffPath = "D:\work\vm\batch-$batchId.vhdx"
-          $rawPath = "D:\work\vm\batch-$batchId.raw"
           $qemu = "C:\Program Files\qemu\qemu-system-x86_64.exe"
           $qemuImg = "C:\Program Files\qemu\qemu-img.exe"
+          $vhdxPath = "D:\work\vm\golden-19044.vhdx"
+          $rawPath = "D:\work\vm\golden-19044.raw"
 
           if (-not (Test-Path $qemu)) { throw "qemu-system-x86_64.exe not found." }
 
@@ -289,20 +288,18 @@ jobs:
           if (-not $ovmfFile) { throw "OVMF UEFI firmware (edk2-x86_64-code.fd) not found under C:\Program Files\qemu." }
           $ovmf = $ovmfFile.FullName
 
-          Write-Host "Flattening differencing VHDX to raw image for fast QEMU boot..."
-          & $qemuImg convert -f vhdx -O raw "$diffPath" "$rawPath"
-          if ($LASTEXITCODE -ne 0) { throw "qemu-img convert to raw failed for batch $batchId." }
+          Write-Host "Converting golden VHDX to raw image for fast QEMU OOBE boot..."
+          & $qemuImg convert -f vhdx -O raw "$vhdxPath" "$rawPath"
+          if ($LASTEXITCODE -ne 0) { throw "qemu-img convert to raw failed." }
 
-          $accel = if ((Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue).State -eq "Enabled") {
-            "whpx,kernel-irqchip=off"
-          } else {
-            "tcg,thread=multi"
-          }
+          # Note: Use tcg,thread=multi with Hyper-V enlightenments to avoid Azure nested WHPX APIC timer deadlocks
+          $accel = "tcg,thread=multi"
+          Write-Host "Booting Golden image with QEMU accel=$accel using firmware $ovmf..."
 
-          Write-Host "Booting batch '$batchId' in QEMU (accel=$accel) using firmware $ovmf..."
+          $monSock = "D:\work\vm\qemu-mon.sock"
           $proc = Start-Process -FilePath $qemu -PassThru -NoNewWindow -ArgumentList @(
             "-machine", "q35,accel=$accel",
-            "-cpu", "Haswell",
+            "-cpu", "Haswell,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time",
             "-m", "4096",
             "-smp", "4",
             "-drive", "if=pflash,format=raw,readonly=on,file=$ovmf",
@@ -310,44 +307,54 @@ jobs:
             "-device", "ide-hd,drive=hd0,bus=ide.0",
             "-netdev", "user,id=net0",
             "-device", "e1000,netdev=net0",
+            "-monitor", "tcp:127.0.0.1:4444,server,nowait",
             "-display", "none",
             "-no-reboot"
           )
 
-          if (-not $proc.WaitForExit(1200000)) {
+          # Wait up to 12 minutes (720000 ms)
+          if (-not $proc.WaitForExit(720000)) {
+            Write-Warning "QEMU timed out after 12 minutes. Capturing VM screen via QEMU monitor..."
+            try {
+              $tcp = New-Object System.Net.Sockets.TcpClient("127.0.0.1", 4444)
+              $stream = $tcp.GetStream()
+              $writer = New-Object System.IO.StreamWriter($stream)
+              $writer.AutoFlush = $true
+              $writer.WriteLine("screendump D:/work/vm/timeout-screen.ppm")
+              Start-Sleep -Seconds 2
+              $tcp.Close()
+            } catch {
+              Write-Warning "Failed to capture screendump: $_"
+            }
             $proc.Kill()
-            "### Batch Result: ``$batchId`` -> TIMEOUT (Boot Hang / BSOD)" >> $env:GITHUB_STEP_SUMMARY
-            throw "Batch '$batchId' timed out after 20 minutes (likely boot loop or BSOD)."
+            throw "Golden VHDX initial OOBE boot timed out after 12 minutes."
           }
 
-          Remove-Item -Path $diffPath -Force -ErrorAction SilentlyContinue
-          & $qemuImg convert -f raw -O vhdx -o subformat=dynamic "$rawPath" "$diffPath"
-          if ($LASTEXITCODE -ne 0) { throw "qemu-img convert back to VHDX failed for batch $batchId." }
+          Write-Host "Converting completed OOBE raw image back to dynamic VHDX..."
+          Remove-Item -Path $vhdxPath -Force -ErrorAction SilentlyContinue
+          & $qemuImg convert -f raw -O vhdx -o subformat=dynamic "$rawPath" "$vhdxPath"
+          if ($LASTEXITCODE -ne 0) { throw "qemu-img convert back to VHDX failed." }
           Remove-Item -Path $rawPath -Force -ErrorAction SilentlyContinue
 
-          $disk = Mount-VHD -Path $diffPath -Passthru
+          $disk = Mount-VHD -Path $vhdxPath -Passthru
           try {
             $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
             $resFile = "$($osPart.DriveLetter):\test-result.txt"
-
-            if (-not (Test-Path $resFile)) {
-              "### Batch Result: ``$batchId`` -> FAIL (No test-result.txt written)" >> $env:GITHUB_STEP_SUMMARY
-              throw "Batch '$batchId' booted/exited without writing test-result.txt."
-            }
-
-            $resultText = (Get-Content $resFile -Raw).Trim()
-            if ($resultText -eq "PASS") {
-              "### Batch Result: ``$batchId`` -> PASS" >> $env:GITHUB_STEP_SUMMARY
-              Write-Host "[PASS] Batch '$batchId' booted and passed all smoke tests."
-            } else {
-              "### Batch Result: ``$batchId`` -> FAIL`n``````text`n$resultText`n``````" >> $env:GITHUB_STEP_SUMMARY
-              throw "Batch '$batchId' failed smoke tests:`n$resultText"
-            }
+            if (-not (Test-Path $resFile)) { throw "Golden VHDX did not produce test-result.txt during initial boot." }
+            $res = (Get-Content $resFile -Raw).Trim()
+            if ($res -ne "PASS") { throw "Golden VHDX initial boot failed: $res" }
+            Remove-Item -Path $resFile -Force -ErrorAction SilentlyContinue
+            Write-Host "Golden VHDX OOBE & baseline smoke test PASSED."
           }
           finally {
-            Dismount-VHD -Path $diffPath
+            Dismount-VHD -Path $vhdxPath
           }
 
-          finally {
-            Dismount-VHD -Path $diffPath
-          }
+      - name: Upload QEMU Timeout Screenshot on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-timeout-debug
+          path: D:\work\vm\timeout-screen.ppm
+          if-no-files-found: ignore
+          
