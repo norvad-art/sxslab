@@ -1,0 +1,132 @@
+name: 2 - Index WinSxS & CBS Database
+
+on:
+  workflow_dispatch:
+    inputs:
+      wim_run_id:
+        description: Workflow 1 Run ID that produced updated-iot-wim (copy from Workflow 1 URL)
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-database:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Disable Defender Real-Time Protection
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath "D:\work" -ErrorAction SilentlyContinue
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build WinSlim.Cli (.NET 8)
+        shell: pwsh
+        run: |
+          foreach ($d in @("D:\work\wim", "D:\work\mount", "D:\work\out", "D:\work\bin")) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          dotnet publish "$env:GITHUB_WORKSPACE\src\WinSlim.Cli\WinSlim.Cli.csproj" `
+            -c Release `
+            -r win-x64 `
+            --self-contained false `
+            -o "D:\work\bin"
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed." }
+
+      - name: Download updated-iot-wim Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: updated-iot-wim
+          path: D:\work\wim
+          run-id: ${{ github.event.inputs.wim_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mount WIM, Collect DISM Exclusions & Compile SQLite DB
+        shell: pwsh
+        run: |
+          $wimPath = "D:\work\wim\install.wim"
+          if (-not (Test-Path $wimPath)) { throw "install.wim not found in downloaded artifact." }
+          if ((Get-Item $wimPath).Length -lt 1GB) { throw "Downloaded install.wim is unexpectedly small." }
+
+          Write-Host "Mounting install.wim (Index 1)..."
+          dism.exe /English /Mount-Wim /WimFile:"$wimPath" /Index:1 /MountDir:"D:\work\mount"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to mount install.wim." }
+
+          try {
+            $exclusionsFile = "D:\work\native_dism_exclusions.txt"
+            $exclusions = New-Object System.Collections.Generic.List[string]
+
+            Write-Host "Querying native DISM Capabilities..."
+            $caps = dism.exe /English /Image:"D:\work\mount" /Get-Capabilities
+            if ($LASTEXITCODE -ne 0) { throw "DISM /Get-Capabilities failed." }
+            foreach ($line in $caps) {
+              if ($line -match '^Capability Identity\s*:\s*(.+)$') {
+                $exclusions.Add($Matches[1].Trim().Split('~')[0])
+              }
+            }
+
+            Write-Host "Querying native DISM Features..."
+            $feats = dism.exe /English /Image:"D:\work\mount" /Get-Features
+            if ($LASTEXITCODE -ne 0) { throw "DISM /Get-Features failed." }
+            foreach ($line in $feats) {
+              if ($line -match '^Feature Name\s*:\s*(.+)$') {
+                $exclusions.Add($Matches[1].Trim())
+              }
+            }
+
+            Write-Host "Querying Provisioned AppX Packages..."
+            $appx = dism.exe /English /Image:"D:\work\mount" /Get-ProvisionedAppxPackages
+            if ($LASTEXITCODE -eq 0) {
+              foreach ($line in $appx) {
+                if ($line -match '^PackageName\s*:\s*(.+)$') {
+                  $exclusions.Add($Matches[1].Trim().Split('_')[0])
+                }
+              }
+            }
+
+            $uniqueExclusions = $exclusions | Select-Object -Unique
+            $uniqueExclusions | Set-Content -Path $exclusionsFile -Encoding UTF8
+            Write-Host "Collected $($uniqueExclusions.Count) unique native DISM exclusions."
+
+            $dbOut = "D:\work\out\compiled-19044.db"
+            $catalogOut = "D:\work\out\non-dism-packages.json"
+
+            & "D:\work\bin\WinSlim.Cli.exe" index `
+              "D:\work\mount" `
+              "$env:GITHUB_WORKSPACE\database\master-rules.json" `
+              "$env:GITHUB_WORKSPACE\database\schema.sql" `
+              "$exclusionsFile" `
+              "$dbOut" `
+              "$catalogOut"
+            if ($LASTEXITCODE -ne 0) { throw "WinSlim.Cli.exe index failed." }
+
+            $dbMB = [math]::Round((Get-Item $dbOut).Length / 1MB, 2)
+            $pkgCount = (Get-Content $catalogOut | ConvertFrom-Json).Count
+
+            "### Workflow 2 Summary" >> $env:GITHUB_STEP_SUMMARY
+            "- **Compiled Database:** ``compiled-19044.db`` ($dbMB MB)" >> $env:GITHUB_STEP_SUMMARY
+            "- **Native DISM Exclusions:** $($uniqueExclusions.Count) items" >> $env:GITHUB_STEP_SUMMARY
+            "- **Non-DISM Removable Packages Cataloged:** $pkgCount packages (``non-dism-packages.json``)" >> $env:GITHUB_STEP_SUMMARY
+          }
+          finally {
+            Write-Host "Discarding WIM mount..."
+            dism.exe /English /Unmount-Wim /MountDir:"D:\work\mount" /Discard | Out-Null
+            dism.exe /English /Cleanup-Wim | Out-Null
+          }
+
+      - name: Upload Compiled Build Database Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: compiled-build-db
+          path: |
+            D:\work\out\compiled-19044.db
+            D:\work\out\non-dism-packages.json
+          retention-days: 14
