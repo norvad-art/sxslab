@@ -62,7 +62,7 @@ jobs:
           }
 
           $wimPath = "D:\work\wim\install.wim"
-          $vhdxPath = "D:\work\vm\golden-19044.vhdx"
+          $vhdxPath = "D:\work\vm\golden-19044.vhd"
           if (-not (Test-Path $wimPath)) { throw "install.wim not found." }
 
           Write-Host "Creating 20GB GPT Dynamic VHDX..."
@@ -108,14 +108,15 @@ jobs:
             if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
           }
 
-          $vhdxPath = "D:\work\vm\golden-19044.vhdx"
+          $vhdxPath = "D:\work\vm\golden-19044.vhd"
           $vmName = "WinSlimGolden"
 
           & $vbox unregistervm $vmName --delete 2>$null
           & $vbox createvm --name $vmName --ostype "Windows10_64" --register
-          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
+          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --paravirtprovider hyperv --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
           & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
           & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$vhdxPath"
+          if ($LASTEXITCODE -ne 0) { throw "VBoxManage storageattach failed." }
 
           Write-Host "Starting VirtualBox VM ($vmName) for initial OOBE boot..."
           & $vbox startvm $vmName --type headless
@@ -199,7 +200,7 @@ jobs:
         with:
           name: golden-vhdx-bundle
           path: |
-            D:\work\vm\golden-19044.vhdx
+            D:\work\vm\golden-19044.vhd
             D:\work\batches\*.json
           retention-days: 3
           compression-level: 0
@@ -258,8 +259,8 @@ jobs:
         shell: pwsh
         run: |
           $batchId = "${{ matrix.batch }}"
-          $goldenPath = "D:\work\vm\golden-19044.vhdx"
-          $diffPath = "D:\work\vm\batch-$batchId.vhdx"
+          $goldenPath = "D:\work\vm\golden-19044.vhd"
+          $diffPath = "D:\work\vm\batch-$batchId.vhd"
           $batchJson = "D:\work\vm\$batchId.json"
 
           New-VHD -Path $diffPath -ParentPath $goldenPath -Differencing | Out-Null
@@ -294,14 +295,15 @@ jobs:
           }
 
           $batchId = "${{ matrix.batch }}"
-          $diffPath = "D:\work\vm\batch-$batchId.vhdx"
+          $diffPath = "D:\work\vm\batch-$batchId.vhd"
           $vmName = "WinSlimBatch-$batchId"
 
           & $vbox unregistervm $vmName --delete 2>$null
           & $vbox createvm --name $vmName --ostype "Windows10_64" --register
-          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
+          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --paravirtprovider hyperv --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
           & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
           & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$diffPath"
+          if ($LASTEXITCODE -ne 0) { throw "VBoxManage storageattach failed." }
 
           Write-Host "Starting VirtualBox VM ($vmName) for batch '$batchId'..."
           & $vbox startvm $vmName --type headless
