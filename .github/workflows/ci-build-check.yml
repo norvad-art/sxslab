@@ -2,10 +2,6 @@ name: CI - Build & Verify .NET Engine
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'src/**'
-      - '.github/workflows/ci-build-check.yml'
 
 permissions:
   contents: read
