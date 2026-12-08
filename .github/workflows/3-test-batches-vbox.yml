@@ -274,7 +274,7 @@ jobs:
             Dismount-VHD -Path $diffPath
           }
 
-       - name: Boot Golden VHDX Once in VirtualBox to Complete First-Boot OOBE
+      - name: Boot Golden VHDX Once in VirtualBox to Complete First-Boot OOBE
         shell: pwsh
         run: |
           $vbox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
@@ -328,4 +328,4 @@ jobs:
             Dismount-VHD -Path $vhdxPath
           }
 
-          
+
