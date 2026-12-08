@@ -109,7 +109,7 @@ jobs:
           }
 
           $vhdxPath = "D:\work\vm\golden-19044.vhd"
-          $vmName = "WinSlimGolden"
+          $vmName = "winGolden"
 
           & $vbox unregistervm $vmName --delete 2>$null
           & $vbox createvm --name $vmName --ostype "Windows10_64" --register
