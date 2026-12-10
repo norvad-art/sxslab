@@ -118,7 +118,7 @@ jobs:
       - name: Download Reusable Golden VHD Artifact
         uses: actions/download-artifact@v4
         with:
-          name: golden-vhd-image
+          name: golden-vhdx-bundle
           path: D:\work\vm
           run-id: ${{ github.event.inputs.vhd_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
