@@ -167,17 +167,26 @@ jobs:
             choco install virtualbox -y --no-progress | Out-Null
             if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
           }
-
+          
           $batchId = "${{ matrix.batch }}"
+          $goldenPath = "D:\work\vm\golden-19044.vhd"
           $diffPath = "D:\work\vm\batch-$batchId.vhd"
           $vmName = "WinSlimBatch-$batchId"
-
+          
           & $vbox unregistervm $vmName --delete 2>$null
+          & $vbox closemedium disk "$diffPath" 2>$null
+          & $vbox closemedium disk "$goldenPath" 2>$null
+          
+          # Register the parent Golden VHD in VirtualBox's media registry first
+          & $vbox openmedium disk "$goldenPath" --type immutable
+          if ($LASTEXITCODE -ne 0) { throw "VBoxManage openmedium failed for golden VHD." }
+          
           & $vbox createvm --name $vmName --ostype "Windows10_64" --register
-          & $vbox modifyvm $vmName --memory 4096 --cpus 2 --firmware efi --chipset ich9 --ioapic on --paravirtprovider minimal --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 64
+          & $vbox modifyvm $vmName --memory 4096 --cpus 2 --firmware efi --chipset ich9 --ioapic on --apic on --hpet on --paravirtprovider minimal --nested-hw-virt off --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxvga --vram 64
           & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
           & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$diffPath"
           if ($LASTEXITCODE -ne 0) { throw "VBoxManage storageattach failed." }
+
 
           Write-Host "Starting VirtualBox VM ($vmName) for batch '$batchId'..."
           & $vbox startvm $vmName --type headless
