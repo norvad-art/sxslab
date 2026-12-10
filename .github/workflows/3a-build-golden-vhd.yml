@@ -73,6 +73,9 @@ jobs:
             bcdboot.exe "$osDrive\Windows" /s "$efiDrive" /f UEFI
             if ($LASTEXITCODE -ne 0) { throw "bcdboot failed." }
 
+            New-Item -ItemType Directory -Path "$efiDrive\EFI\Boot" -Force | Out-Null
+            Copy-Item "$efiDrive\EFI\Microsoft\Boot\bootmgfw.efi" "$efiDrive\EFI\Boot\bootx64.efi" -Force
+
             New-Item -ItemType Directory -Path "$osDrive\Windows\Panther" -Force | Out-Null
             New-Item -ItemType Directory -Path "$osDrive\Windows\Setup\Scripts" -Force | Out-Null
 
@@ -99,7 +102,7 @@ jobs:
 
           & $vbox unregistervm $vmName --delete 2>$null
           & $vbox createvm --name $vmName --ostype "Windows10_64" --register
-          & $vbox modifyvm $vmName --memory 4096 --cpus 4 --firmware efi --chipset ich9 --ioapic on --paravirtprovider hyperv --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 32
+          & $vbox modifyvm $vmName --memory 4096 --cpus 2 --firmware efi --chipset ich9 --ioapic on --paravirtprovider minimal --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxsvga --vram 64
           & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
           & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$vhdPath"
           if ($LASTEXITCODE -ne 0) { throw "VBoxManage storageattach failed." }
@@ -145,13 +148,14 @@ jobs:
           finally {
             Dismount-VHD -Path $vhdPath
           }
-
-      - name: Upload VirtualBox Timeout Screenshot on Failure
+      - name: Upload VirtualBox Debug Logs on Failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: vbox-timeout-debug
-          path: D:\work\vm\timeout-screen.png
+          path: |
+            D:\work\vm\timeout-screen.png
+            C:\Users\runneradmin\VirtualBox VMs\WinSlimGolden\Logs\VBox.log
           if-no-files-found: ignore
 
       - name: Upload Reusable Golden VHD Artifact
