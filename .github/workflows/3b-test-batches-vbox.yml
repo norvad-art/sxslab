@@ -145,6 +145,9 @@ jobs:
             if (-not $osPart) { throw "Could not detect OS partition drive letter on differencing VHD." }
             $osDrive = "$($osPart.DriveLetter):"
 
+            sc.exe config TrustedInstaller start= demand | Out-Null
+            net start TrustedInstaller 2>$null | Out-Null
+
             Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
             & "D:\work\bin\WinSlim.Cli.exe" strip `
               "$osDrive\" `
