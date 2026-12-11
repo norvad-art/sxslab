@@ -29,7 +29,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     outputs:
-      batches: ${{ steps.make-batches.outputs.batches }}
+      workers: ${{ steps.make-batches.outputs.workers }}
 
     steps:
       - name: Download compiled-build-db Artifact
@@ -88,9 +88,27 @@ jobs:
             }
           }
 
-          $jsonMatrix = ConvertTo-Json -InputObject @($batchNames) -Compress
-          Write-Host "Generated batches: $jsonMatrix"
-          "batches=$jsonMatrix" >> $env:GITHUB_OUTPUT
+          $workerCount = 5
+          $buckets = @{}
+          for ($i = 0; $i -lt $batchNames.Count; $i++) {
+            $w = "worker-$($i % $workerCount)"
+            if (-not $buckets[$w]) { $buckets[$w] = @() }
+            $buckets[$w] += $batchNames[$i]
+          }
+
+          $workerMatrix = @(
+            $buckets.Keys | Sort-Object | ForEach-Object {
+              [ordered]@{
+                id   = $_
+                list = ($buckets[$_] -join ',')
+              }
+            }
+          )
+
+          $jsonMatrix = ConvertTo-Json -InputObject $workerMatrix -Compress
+          Write-Host "Generated workers: $jsonMatrix"
+          "workers=$jsonMatrix" >> $env:GITHUB_OUTPUT
+
 
       - name: Upload Batch Definitions Artifact
         uses: actions/upload-artifact@v4
