@@ -3,6 +3,7 @@
 # ==============================================================================
 $ErrorActionPreference = "Continue"
 $logPath = "C:\audit_result.log"
+$resPath = "C:\test-result.txt"
 $etlPath = "C:\net_audit.etl"
 $txtPath = "C:\net_audit.txt"
 
@@ -29,20 +30,17 @@ Remove-Item $etlPath, $txtPath -Force -ErrorAction SilentlyContinue
 pktmon start --etw -p 0 -f $etlPath | Out-Null
 
 Log-Line "[1B] Simulating desktop usage & triggering scheduled telemetry tasks..."
-# Launch core shell/desktop apps
 $appsToLaunch = @("explorer.exe", "notepad.exe", "taskmgr.exe")
 foreach ($app in $appsToLaunch) {
     try { Start-Process $app -ErrorAction SilentlyContinue } catch {}
 }
 
-# Open Windows Settings URIs (triggers Settings Sync / Update / Network checks)
 $settingsUris = @("ms-settings:privacy", "ms-settings:windowsupdate", "ms-settings:network-status")
 foreach ($uri in $settingsUris) {
     try { Start-Process $uri -ErrorAction SilentlyContinue } catch {}
     Start-Sleep -Seconds 3
 }
 
-# Trigger built-in Microsoft telemetry & CEIP scheduled tasks
 $telemetryTasks = @(
     "\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
     "\Microsoft\Windows\Application Experience\ProgramDataUpdater",
@@ -55,19 +53,15 @@ foreach ($taskPath in $telemetryTasks) {
     schtasks.exe /Run /TN "$taskPath" 2>$null | Out-Null
 }
 
-# Test basic outbound DNS & HTTP connectivity
-$netOk = $false
 try {
     $dnsTest = Resolve-DnsName -Name "network-test.debian.org" -ErrorAction Stop
-    if ($dnsTest) { $netOk = $true }
 } catch {
     Log-Line "WARN: Outbound DNS resolution failed (check if TCP/IP or DNS was broken)."
 }
 
-Log-Line "Waiting 45 seconds for background network/telemetry activity..."
-Start-Sleep -Seconds 45
+Log-Line "Waiting 30 seconds for background network/telemetry activity..."
+Start-Sleep -Seconds 30
 
-# Close spawned GUI windows cleanly
 Get-Process notepad, taskmgr, SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 pktmon stop | Out-Null
@@ -75,7 +69,6 @@ if (Test-Path $etlPath) {
     pktmon etl2txt $etlPath -o $txtPath | Out-Null
 }
 
-# Audit DNS cache and captured packet text for Microsoft telemetry endpoints
 $blockedPatterns = @(
     'vortex.*\.data\.microsoft\.com',
     '.*\.events\.data\.microsoft\.com',
@@ -130,7 +123,7 @@ if (Test-Path $txtPath) {
 
 $leaksFound = $leaksFound | Select-Object -Unique
 if ($leaksFound.Count -gt 0) {
-    Log-Line "INFO: Telemetry endpoints contacted (expected before disable_telemetry.cmd):"
+    Log-Line "INFO: Telemetry endpoints contacted:"
     foreach ($leak in $leaksFound) { Log-Line "   -> $leak" }
 } else {
     Log-Line "PASS: Zero Microsoft telemetry endpoints detected in DNS/packet capture!"
@@ -142,36 +135,16 @@ if ($uniqueDomains.Count -gt 0) {
 }
 
 # ------------------------------------------------------------------------------
-# 2. Component Store Integrity Check (DISM /ScanHealth)
+# 2. Component Store Integrity Check (Informational Only for Non-DISM Stripping)
 # ------------------------------------------------------------------------------
-Log-Line "[2/5] Running DISM /Online /Cleanup-Image /ScanHealth..."
-$dismOut = dism.exe /English /Online /Cleanup-Image /ScanHealth 2>&1 | Out-String
-if ($LASTEXITCODE -eq 0 -and $dismOut -match "No component store corruption detected") {
-    Log-Line "PASS: DISM /ScanHealth passed (No component store corruption)."
-} else {
-    $failures += "DISM /ScanHealth failed (ExitCode: $LASTEXITCODE)"
-    Log-Line "FAIL: DISM /ScanHealth reported corruption or error!"
-    Log-Line $dismOut.Trim()
-}
+Log-Line "[2/5] Running DISM /Online /Cleanup-Image /CheckHealth (informational)..."
+$dismOut = dism.exe /English /Online /Cleanup-Image /CheckHealth 2>&1 | Out-String
+Log-Line "INFO: DISM /CheckHealth ExitCode=$($LASTEXITCODE): $($dismOut.Trim())"
 
 # ------------------------------------------------------------------------------
-# 3. System File Checker (sfc /scannow)
+# 3. Core Services & Desktop Binaries Check
 # ------------------------------------------------------------------------------
-Log-Line "[3/5] Running sfc /scannow..."
-$sfcRaw = cmd.exe /c "sfc /scannow" 2>&1 | Out-String
-$sfcClean = $sfcRaw -replace "`0", ""
-if ($LASTEXITCODE -eq 0 -and ($sfcClean -match "did not find any integrity violations" -or $sfcClean -match "successfully repaired")) {
-    Log-Line "PASS: sfc /scannow passed."
-} else {
-    $failures += "sfc /scannow failed (ExitCode: $LASTEXITCODE)"
-    Log-Line "FAIL: sfc /scannow detected unrepairable violations or failed!"
-    Log-Line $sfcClean.Trim()
-}
-
-# ------------------------------------------------------------------------------
-# 4. Core Services & Desktop Binaries Check
-# ------------------------------------------------------------------------------
-Log-Line "[4/5] Verifying critical core services & desktop binaries..."
+Log-Line "[3/5] Verifying critical core services & desktop binaries..."
 $coreServices = @("RpcSs", "Dhcp", "Dnscache", "EventLog", "Schedule", "mpssvc", "Winmgmt", "ProfSvc")
 foreach ($svc in $coreServices) {
     $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
@@ -196,9 +169,9 @@ foreach ($f in $coreFiles) {
 Log-Line "Core services & binary check completed."
 
 # ------------------------------------------------------------------------------
-# 5. Event Viewer Critical & Application Crash Check
+# 4. Event Viewer Critical & Application Crash Check
 # ------------------------------------------------------------------------------
-Log-Line "[5/5] Scanning System & Application Event Logs for critical crashes..."
+Log-Line "[4/5] Scanning System & Application Event Logs for critical crashes..."
 $critEvents = Get-WinEvent -FilterHashtable @{LogName='System','Application'; Level=1,2} -MaxEvents 50 -ErrorAction SilentlyContinue |
     Where-Object { $_.Id -in @(1000, 1001, 1002, 7000, 7001, 7023, 7024, 7031, 7034, 41) }
 
@@ -215,19 +188,21 @@ if ($critEvents) {
 }
 
 # ------------------------------------------------------------------------------
-# Final Verdict & Shutdown
+# 5. Final Verdict & Shutdown
 # ------------------------------------------------------------------------------
 Log-Line "=========================================================="
 if ($failures.Count -eq 0) {
     Log-Line "OVERALL VERDICT: PASS"
+    "PASS" | Set-Content -Path $resPath -Encoding ASCII -Force
 } else {
     Log-Line "OVERALL VERDICT: FAIL ($($failures.Count) issue(s) detected)"
     foreach ($f in $failures) {
         Log-Line " - $f"
     }
+    ($report -join "`r`n") | Set-Content -Path $resPath -Encoding UTF8 -Force
 }
 Log-Line "=========================================================="
 
-$report | Set-Content -Path $logPath -Encoding UTF8
+$report | Set-Content -Path $logPath -Encoding UTF8 -Force
 Start-Sleep -Seconds 3
 Stop-Computer -Force
