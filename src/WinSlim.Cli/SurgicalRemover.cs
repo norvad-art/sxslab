@@ -188,13 +188,8 @@ public static class SurgicalRemover
                 list.Add(childName);
             }
         }
-
         var queue = new Queue<string>();
-        var allRuleIds = new List<string>(ruleIds);
-        if (!string.IsNullOrWhiteSpace(singleRuleId) && !allRuleIds.Contains(singleRuleId, StringComparer.OrdinalIgnoreCase))
-            allRuleIds.Add(singleRuleId);
-
-        foreach (string rId in allRuleIds)
+        foreach (string rId in ruleIds)
         {
             if (byRule.TryGetValue(rId, out var matches))
             {
@@ -202,7 +197,7 @@ public static class SurgicalRemover
                     queue.Enqueue(name);
             }
         }
-        foreach (string name in packageNames.Concat(packages))
+        foreach (string name in packageNames)
         {
             queue.Enqueue(name);
         }
