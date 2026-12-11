@@ -152,12 +152,26 @@ jobs:
               "$batchJson"
             if ($LASTEXITCODE -ne 0) { throw "WinSlim.Cli.exe strip failed for batch $batchId." }
 
-            Copy-Item "$env:GITHUB_WORKSPACE\tests\vm-smoke-test.ps1" "$osDrive\smoke-test.ps1" -Force
+            Copy-Item "$env:GITHUB_WORKSPACE\scripts\vm_audit.ps1" "$osDrive\smoke-test.ps1" -Force
             "TEST" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
+
+            $startupDir = "$osDrive\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
+            New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
+            @"
+          @echo off
+          if exist C:\run-smoke-test.flag (
+              del /f /q C:\run-smoke-test.flag
+              powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\smoke-test.ps1
+          )
+          "@ | Set-Content -Path "$startupDir\run-smoke.cmd" -Encoding ASCII -Force
+
+            bcdedit /store "$osDrive\EFI\Microsoft\Boot\BCD" /set "{default}" recoveryenabled No
+            bcdedit /store "$osDrive\EFI\Microsoft\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures
           }
           finally {
             Dismount-VHD -Path $diffPath
           }
+
 
       - name: Boot Differencing VHD in VirtualBox & Evaluate Smoke Test
         shell: pwsh
