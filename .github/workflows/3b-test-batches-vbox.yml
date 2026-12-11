@@ -165,12 +165,28 @@ jobs:
               ')'
             ) | Set-Content -Path "$startupDir\run-smoke.cmd" -Encoding ASCII -Force
 
-            bcdedit /store "$osDrive\EFI\Microsoft\Boot\BCD" /set "{default}" recoveryenabled No
-            bcdedit /store "$osDrive\EFI\Microsoft\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures
-          }
-          finally {
-            Dismount-VHD -Path $diffPath
-          }
+            $bcdApplied = $false
+            $efiPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } | Select-Object -First 1
+            if ($efiPart) {
+              $efiLetter = @('S','T','U','V','W','Y','Z') | Where-Object { -not (Test-Path "${_}:") } | Select-Object -First 1
+              $efiPart | Add-PartitionAccessPath -AccessPath "${efiLetter}:\"
+              try {
+                if (Test-Path "${efiLetter}:\EFI\Microsoft\Boot\BCD") {
+                  bcdedit /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" recoveryenabled No | Out-Null
+                  bcdedit /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures | Out-Null
+                  $bcdApplied = $true
+                }
+              }
+              finally {
+                $efiPart | Remove-PartitionAccessPath -AccessPath "${efiLetter}:\" -ErrorAction SilentlyContinue
+              }
+            } elseif (Test-Path "$osDrive\Boot\BCD") {
+              bcdedit /store "$osDrive\Boot\BCD" /set "{default}" recoveryenabled No | Out-Null
+              bcdedit /store "$osDrive\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures | Out-Null
+              $bcdApplied = $true
+            }
+            Write-Host "Offline BCD recovery suppression applied: $bcdApplied"
+
 
 
       - name: Boot Differencing VHD in VirtualBox & Evaluate Smoke Test
