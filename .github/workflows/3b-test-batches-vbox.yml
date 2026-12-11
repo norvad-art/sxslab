@@ -14,6 +14,11 @@ on:
         type: boolean
         required: false
         default: false
+      only_unclassified:
+        description: ONLY test unclassified non-DISM packages (skip classified batches)
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -43,21 +48,44 @@ jobs:
 
           $catalog = Get-Content "D:\work\db\non-dism-packages.json" | ConvertFrom-Json
           $includeUnclassified = "${{ github.event.inputs.include_unclassified }}" -eq "true"
+          $onlyUnclassified = "${{ github.event.inputs.only_unclassified }}" -eq "true"
+          $chunkSize = 25
 
           $groups = $catalog | Where-Object {
-            $includeUnclassified -or ($_.ruleId -ne "unclassified")
+            if ($onlyUnclassified) {
+              $_.ruleId -eq "unclassified"
+            } else {
+              $includeUnclassified -or ($_.ruleId -ne "unclassified")
+            }
           } | Group-Object -Property ruleId
 
           $batchNames = New-Object System.Collections.Generic.List[string]
           foreach ($g in $groups) {
-            $batchId = $g.Name
             $pkgList = @($g.Group | ForEach-Object { $_.packageName })
-            $batchObj = [ordered]@{
-              batchId = $batchId
-              packages = $pkgList
+
+            if ($g.Name -eq "unclassified" -and $pkgList.Count -gt $chunkSize) {
+              $chunkIndex = 1
+              for ($i = 0; $i -lt $pkgList.Count; $i += $chunkSize) {
+                $end = [Math]::Min($i + $chunkSize - 1, $pkgList.Count - 1)
+                $slice = @($pkgList[$i..$end])
+                $batchId = "unclassified-$chunkIndex"
+                $batchObj = [ordered]@{
+                  batchId  = $batchId
+                  packages = $slice
+                }
+                $batchObj | ConvertTo-Json -Depth 4 | Set-Content -Path "D:\work\batches\$batchId.json" -Encoding UTF8
+                $batchNames.Add($batchId)
+                $chunkIndex++
+              }
+            } else {
+              $batchId = $g.Name
+              $batchObj = [ordered]@{
+                batchId  = $batchId
+                packages = $pkgList
+              }
+              $batchObj | ConvertTo-Json -Depth 4 | Set-Content -Path "D:\work\batches\$batchId.json" -Encoding UTF8
+              $batchNames.Add($batchId)
             }
-            $batchObj | ConvertTo-Json -Depth 4 | Set-Content -Path "D:\work\batches\$batchId.json" -Encoding UTF8
-            $batchNames.Add($batchId)
           }
 
           $jsonMatrix = ConvertTo-Json -InputObject @($batchNames) -Compress
