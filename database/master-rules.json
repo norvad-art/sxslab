@@ -21,12 +21,22 @@
       "locked": true,
       "patterns": [
         "Microsoft-Windows-Foundation-Package*",
+        "Microsoft-Windows-WindowsFoundation-*",
+        "Microsoft-Windows-UserExperience-Desktop-*",
+        "Microsoft-Windows-ShellExperienceHost*",
+        "Microsoft-Windows-StartMenuExperienceHost*",
+        "Microsoft-Windows-CloudExperienceHost*",
+        "Microsoft-Windows-AppX-Deployment*",
+        "Microsoft-Windows-ApplicationModel*",
         "Microsoft-Windows-EnterpriseS-SPP-Components*",
         "Microsoft-Windows-Client-Desktop-Required-*",
         "Microsoft-Windows-Shell-Wallpaper-Common*",
         "Microsoft-Windows-Security-SPP-*",
         "Microsoft-Windows-UpdateTargeting-*",
-        "Microsoft-Windows-CoreSystem-*"
+        "Microsoft-Windows-CoreSystem-*",
+        "Microsoft-Windows-WinBio*",
+        "Microsoft-Windows-CredentialProvider*",
+        "Microsoft-Windows-NGC*"
       ]
     },
     {
@@ -93,6 +103,76 @@
         "Microsoft-Windows-Speech-*",
         "Microsoft-Windows-TabletPC-*",
         "Microsoft-Windows-Handwriting-*"
+      ]
+    },
+        {
+      "id": "rem-netfx-wcf",
+      "category": "Runtime",
+      "displayName": ".NET Legacy & WCF Activation Services",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-NetFx2-*",
+        "Microsoft-Windows-NetFx3-*",
+        "Microsoft-Windows-NetFx-AutoNgen*",
+        "Microsoft-Windows-NetFx-Ngen*",
+        "Microsoft-Windows-NetFx-Shared-*",
+        "Microsoft-Windows-NetFx4-WCF-*"
+      ]
+    },
+    {
+      "id": "rem-enterprise-net",
+      "category": "Networking",
+      "displayName": "NFS Client, Offline Files & DirectAccess",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-NFS-Client*",
+        "Microsoft-Windows-OfflineFiles-*",
+        "Microsoft-Windows-Network-Connectivity-Assistant*",
+        "Microsoft-Windows-NetworkDiagnostics-DirectAccess*",
+        "Microsoft-Windows-SimpleTCP*",
+        "Microsoft-Windows-Telnet-Client*",
+        "Microsoft-Windows-TFTP-Client*",
+        "Microsoft-Windows-RDC*"
+      ]
+    },
+    {
+      "id": "rem-accessories",
+      "category": "Apps",
+      "displayName": "Classic Inbox Accessories (Notepad FoD, Calc, WordPad, OCR)",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-Notepad-FoD*",
+        "microsoft-windows-notepad-fod*",
+        "Microsoft-Windows-win32calc*",
+        "Microsoft-Windows-WordPad*",
+        "Microsoft-Windows-MSPaint*",
+        "Microsoft-Windows-SnippingTool*",
+        "Microsoft-Windows-StepsRecorder*",
+        "Microsoft-Windows-QuickAssist*",
+        "Microsoft-Windows-WinOcr*"
+      ]
+    },
+    {
+      "id": "rem-multimedia",
+      "category": "Multimedia",
+      "displayName": "Restricted Codecs, WMP & Webcam Experience",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-Multimedia-RestrictedCodecs*",
+        "Microsoft-Windows-Multimedia-WMPDMC*",
+        "Microsoft-Windows-MediaPlayer*",
+        "Microsoft-Windows-WebcamExperience*"
+      ]
+    },
+    {
+      "id": "rem-accessibility",
+      "category": "Accessibility",
+      "displayName": "Ease of Access (Narrator, Magnifier, OSK)",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Windows-Narrator*",
+        "Microsoft-Windows-Magnifier*",
+        "Microsoft-Windows-OSK*"
       ]
     },
     {
