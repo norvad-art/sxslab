@@ -149,7 +149,7 @@ jobs:
             Add-MpPreference -ExclusionPath "$osDrive\" -ErrorAction SilentlyContinue
 
             $cliExe = "D:\work\bin\WinSlim.Cli.exe"
-            $cliArgs = "strip `"$osDrive\`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
+            $cliArgs = "strip `"$osDrive`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
             $logFile = "D:\work\strip-$batchId.log"
             $taskName = "WinSlimStrip-$batchId"
 
