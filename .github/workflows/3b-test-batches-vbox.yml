@@ -52,15 +52,60 @@ jobs:
           $chunkSize = 25
 
           $neverRemove = @(
+            # Core OS, Kernel, Foundation & Edition Definitions
             "*WindowsFoundation*",
-            "*UserExperience-Desktop*",
             "*Client-Desktop-Required*",
             "*CoreSystem*",
             "*ServicingStack*",
             "*EditionPack*",
             "*EditionSpecific*",
+            "*Product-onecore*",
+            "*ServerCore*",
+            "*MinWin*",
+            "*Base-Package*",
+
+            # Desktop Shell, Explorer, Start Menu & UWP Host
+            "*UserExperience-Desktop*",
+            "*ShellExperienceHost*",
+            "*StartMenuExperienceHost*",
+            "*CloudExperienceHost*",
+            "*AppX-Deployment*",
+            "*ApplicationModel*",
+            "*DesktopView*",
+            "*immersivecontrolpanel*",
+            "*SystemSettings*",
+
+            # Security, Logon, Credentials & Crypto
             "*WinBio*",
-            "*CloudExperienceHost*"
+            "*Security-SPP*",
+            "*CredentialProvider*",
+            "*NGC*",
+            "*Lsa*",
+            "*Crypt*",
+            "*CodeIntegrity*",
+            "*SecureBoot*",
+
+            # Core Storage, PnP, Networking & Graphics Subsystems
+            "*Storage*",
+            "*FileSystem*",
+            "*PnP*",
+            "*PlugPlay*",
+            "*Network-Basic*",
+            "*Networking-Base*",
+            "*TCPIP*",
+            "*DirectX*",
+            "*Graphics*",
+            "*DWM*",
+            "*Win32k*",
+            "*PowerManagement*",
+
+            # Already Verified Safe (No need to re-test)
+            "*NetFx*",
+            "*NFS-Client*",
+            "*OfflineFiles*",
+            "*Notepad-FoD*",
+            "*Multimedia-RestrictedCodecs*",
+            "*Multimedia-WMPDMC*"
           )
 
           $groups = $catalog | Where-Object {
