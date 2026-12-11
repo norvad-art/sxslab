@@ -157,13 +157,13 @@ jobs:
 
             $startupDir = "$osDrive\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
             New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
-            @"
-          @echo off
-          if exist C:\run-smoke-test.flag (
-              del /f /q C:\run-smoke-test.flag
-              powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\smoke-test.ps1
-          )
-          "@ | Set-Content -Path "$startupDir\run-smoke.cmd" -Encoding ASCII -Force
+            @(
+              '@echo off'
+              'if exist C:\run-smoke-test.flag ('
+              '    del /f /q C:\run-smoke-test.flag'
+              '    powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\smoke-test.ps1'
+              ')'
+            ) | Set-Content -Path "$startupDir\run-smoke.cmd" -Encoding ASCII -Force
 
             bcdedit /store "$osDrive\EFI\Microsoft\Boot\BCD" /set "{default}" recoveryenabled No
             bcdedit /store "$osDrive\EFI\Microsoft\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures
