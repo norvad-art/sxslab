@@ -101,22 +101,28 @@ jobs:
 
   test-batch:
     needs: prepare-batches
-    if: ${{ needs.prepare-batches.outputs.batches != '[]' }}
+    if: ${{ needs.prepare-batches.outputs.workers != '[]' }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        batch: ${{ fromJson(needs.prepare-batches.outputs.batches) }}
+        worker: ${{ fromJson(needs.prepare-batches.outputs.workers) }}
 
     steps:
-      - name: Disable Defender & Enable Long Paths
+      - name: Disable Defender, Enable Long Paths & Install VirtualBox
         shell: pwsh
         run: |
           Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name "LongPathsEnabled" -Value 1 -Type DWord -Force
           Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
           Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE -ErrorAction SilentlyContinue
           Add-MpPreference -ExclusionPath "D:\work" -ErrorAction SilentlyContinue
+
+          $vbox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
+          if (-not (Test-Path $vbox)) {
+            choco install virtualbox -y --no-progress | Out-Null
+            if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
+          }
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -157,177 +163,197 @@ jobs:
           name: test-batch-definitions
           path: D:\work\batches
 
-      - name: Create Differencing Disk & Run Surgical Removal
-        shell: pwsh
-        run: |
-          $batchId = "${{ matrix.batch }}"
-          $goldenPath = "D:\work\vm\golden-19044.vhd"
-          $diffPath = "D:\work\vm\batch-$batchId.vhd"
-          $batchJson = "D:\work\batches\$batchId.json"
-
-          New-VHD -Path $diffPath -ParentPath $goldenPath -Differencing | Out-Null
-          $disk = Mount-VHD -Path $diffPath -Passthru
-
-          try {
-            $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
-            if (-not $osPart) { throw "Could not detect OS partition drive letter on differencing VHD." }
-            $osDrive = "$($osPart.DriveLetter):"
-
-            Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
-            Add-MpPreference -ExclusionPath "$osDrive\" -ErrorAction SilentlyContinue
-
-            $cliExe = "D:\work\bin\WinSlim.Cli.exe"
-            $cliArgs = "strip `"$osDrive`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
-            $logFile = "D:\work\strip-$batchId.log"
-            $taskName = "WinSlimStrip-$batchId"
-
-            $cmdArgs = "/c `"`"$cliExe`" $cliArgs > `"$logFile`" 2>&1`""
-            $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $cmdArgs
-            $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
-
-            try {
-              $startTime = (Get-Date).AddSeconds(-1)
-              Start-ScheduledTask -TaskName $taskName
-
-              do {
-                Start-Sleep -Seconds 2
-                $task = Get-ScheduledTask -TaskName $taskName
-                $info = Get-ScheduledTaskInfo -TaskName $taskName
-              } while ($task.State -in @('Running', 'Queued') -or $info.LastRunTime -lt $startTime)
-
-              if (Test-Path $logFile) {
-                Get-Content $logFile | Out-Host
-              }
-
-              if ($info.LastTaskResult -ne 0) {
-                throw "WinSlim.Cli.exe failed with exit code $($info.LastTaskResult)"
-              }
-            }
-            finally {
-              Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-            }
-
-            Copy-Item "$env:GITHUB_WORKSPACE\scripts\vm_audit.ps1" "$osDrive\smoke-test.ps1" -Force
-            "TEST" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
-
-            $startupDir = "$osDrive\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
-            New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
-            @(
-              '@echo off'
-              'if exist C:\run-smoke-test.flag ('
-              '    del /f /q C:\run-smoke-test.flag'
-              '    powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\smoke-test.ps1'
-              ')'
-            ) | Set-Content -Path "$startupDir\run-smoke.cmd" -Encoding ASCII -Force
-
-            $bcdApplied = $false
-            $efiPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } | Select-Object -First 1
-            if ($efiPart) {
-              $efiLetter = @('S','T','U','V','W','Y','Z') | Where-Object { -not (Test-Path "${_}:") } | Select-Object -First 1
-              $efiPart | Add-PartitionAccessPath -AccessPath "${efiLetter}:\"
-              try {
-                if (Test-Path "${efiLetter}:\EFI\Microsoft\Boot\BCD") {
-                  bcdedit /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" recoveryenabled No | Out-Null
-                  bcdedit /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures | Out-Null
-                  $bcdApplied = $true
-                }
-              }
-              finally {
-                $efiPart | Remove-PartitionAccessPath -AccessPath "${efiLetter}:\" -ErrorAction SilentlyContinue
-              }
-            } elseif (Test-Path "$osDrive\Boot\BCD") {
-              bcdedit /store "$osDrive\Boot\BCD" /set "{default}" recoveryenabled No | Out-Null
-              bcdedit /store "$osDrive\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures | Out-Null
-              $bcdApplied = $true
-            }
-            Write-Host "Offline BCD recovery suppression applied: $bcdApplied"
-          }
-          finally {
-            Dismount-VHD -Path $diffPath
-          }
-
-      - name: Boot Differencing VHD in VirtualBox & Evaluate Smoke Test
+      - name: Run Surgical Strip & VirtualBox Audit Loop
         shell: pwsh
         run: |
           $vbox = "C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
-          if (-not (Test-Path $vbox)) {
-            choco install virtualbox -y --no-progress | Out-Null
-            if (-not (Test-Path $vbox)) { throw "VBoxManage.exe not found on runner." }
-          }
-          
-          $batchId = "${{ matrix.batch }}"
           $goldenPath = "D:\work\vm\golden-19044.vhd"
-          $diffPath = "D:\work\vm\batch-$batchId.vhd"
-          $vmName = "WinSlimBatch-$batchId"
+          $batchList = "${{ matrix.worker.list }}" -split ','
+          $anyFailed = $false
 
-          & $vbox unregistervm $vmName --delete 2>$null
-          & $vbox closemedium disk "$diffPath" 2>$null
-          & $vbox closemedium disk "$goldenPath" 2>$null
+          foreach ($batchId in $batchList) {
+            if ([string]::IsNullOrWhiteSpace($batchId)) { continue }
+            Write-Host "=========================================="
+            Write-Host "Starting batch '$batchId'..."
+            Write-Host "=========================================="
 
-          & $vbox createvm --name $vmName --ostype "Windows10_64" --register
-          & $vbox modifyvm $vmName --memory 4096 --cpus 2 --firmware efi --chipset ich9 --ioapic on --apic on --hpet on --paravirtprovider minimal --nested-hw-virt off --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxvga --vram 64
-          & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
+            $diffPath = "D:\work\vm\batch-$batchId.vhd"
+            $batchJson = "D:\work\batches\$batchId.json"
+            $vmName = "WinSlimBatch-$batchId"
 
-          # Register parent Golden VHD in VirtualBox's media registry, then swap to the differencing child
-          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$goldenPath"
-          if ($LASTEXITCODE -ne 0) { throw "VBoxManage storageattach failed for parent golden VHD." }
-          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
+            try {
+              New-VHD -Path $diffPath -ParentPath $goldenPath -Differencing | Out-Null
+              $disk = Mount-VHD -Path $diffPath -Passthru
 
-          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$diffPath"
-          if ($LASTEXITCODE -ne 0) { throw "VBoxManage storageattach failed for differencing VHD." }
-
-          Write-Host "Starting VirtualBox VM ($vmName) for batch '$batchId'..."
-          & $vbox startvm $vmName --type headless
-
-          $deadline = (Get-Date).AddMinutes(10)
-          while ((Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 10
-            $info = & $vbox showvminfo $vmName --machinereadable
-            if ($info -match 'VMState="poweroff"') {
-              Write-Host "Batch VM '$vmName' powered off cleanly."
-              break
-            }
-          }
-
-           $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
-          if ($finalState -notmatch 'VMState="poweroff"') {
-            & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-$batchId.png" 2>$null
-            & $vbox controlvm $vmName poweroff 2>$null
-            Start-Sleep -Seconds 3
-            & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none 2>$null
-            & $vbox closemedium disk "$diffPath" 2>$null
-            & $vbox unregistervm $vmName --delete 2>$null
-
-            # Mount differencing VHD to extract Automatic Repair (SrtTrail.txt) / Minidump diagnostics
-            $crashDiag = "No SrtTrail.txt or Minidump found (hung before WinRE)."
-            $diagDisk = Mount-VHD -Path $diffPath -Passthru -ErrorAction SilentlyContinue
-            if ($diagDisk) {
               try {
-                $diagPart = Get-Partition -DiskNumber $diagDisk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
-                if ($diagPart) {
-                  $dDrive = "$($diagPart.DriveLetter):"
-                  $srtPath = "$dDrive\Windows\System32\LogFiles\Srt\SrtTrail.txt"
-                  $dumps = Get-ChildItem "$dDrive\Windows\Minidump\*.dmp" -ErrorAction SilentlyContinue
-                  if (Test-Path $srtPath) {
-                    $crashDiag = (Get-Content $srtPath -Raw)
-                  } elseif ($dumps) {
-                    $crashDiag = "BSOD Minidump generated: $($dumps.Name -join ', ')"
+                $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+                if (-not $osPart) { throw "Could not detect OS partition drive letter on differencing VHD." }
+                $osDrive = "$($osPart.DriveLetter):"
+
+                Add-MpPreference -ExclusionPath "$osDrive\" -ErrorAction SilentlyContinue
+
+                $cliExe = "D:\work\bin\WinSlim.Cli.exe"
+                $cliArgs = "strip `"$osDrive`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
+                $logFile = "D:\work\strip-$batchId.log"
+                $taskName = "WinSlimStrip-$batchId"
+
+                $cmdArgs = "/c `"`"$cliExe`" $cliArgs > `"$logFile`" 2>&1`""
+                $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $cmdArgs
+                $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+                Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+
+                try {
+                  $startTime = (Get-Date).AddSeconds(-1)
+                  Start-ScheduledTask -TaskName $taskName
+
+                  do {
+                    Start-Sleep -Seconds 2
+                    $task = Get-ScheduledTask -TaskName $taskName
+                    $info = Get-ScheduledTaskInfo -TaskName $taskName
+                  } while ($task.State -in @('Running', 'Queued') -or $info.LastRunTime -lt $startTime)
+
+                  if (Test-Path $logFile) { Get-Content $logFile | Out-Host }
+                  if ($info.LastTaskResult -ne 0) {
+                    throw "WinSlim.Cli.exe failed with exit code $($info.LastTaskResult)"
                   }
                 }
-              } finally {
+                finally {
+                  Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+                }
+
+                Copy-Item "$env:GITHUB_WORKSPACE\scripts\vm_audit.ps1" "$osDrive\smoke-test.ps1" -Force
+                "TEST" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
+
+                $startupDir = "$osDrive\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
+                New-Item -ItemType Directory -Path $startupDir -Force | Out-Null
+                @(
+                  '@echo off'
+                  'if exist C:\run-smoke-test.flag ('
+                  '    del /f /q C:\run-smoke-test.flag'
+                  '    powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\smoke-test.ps1'
+                  ')'
+                ) | Set-Content -Path "$startupDir\run-smoke.cmd" -Encoding ASCII -Force
+
+                $efiPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' } | Select-Object -First 1
+                if ($efiPart) {
+                  $efiLetter = @('S','T','U','V','W','Y','Z') | Where-Object { -not (Test-Path "${_}:") } | Select-Object -First 1
+                  $efiPart | Add-PartitionAccessPath -AccessPath "${efiLetter}:\"
+                  try {
+                    if (Test-Path "${efiLetter}:\EFI\Microsoft\Boot\BCD") {
+                      bcdedit /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" recoveryenabled No | Out-Null
+                      bcdedit /store "${efiLetter}:\EFI\Microsoft\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures | Out-Null
+                    }
+                  }
+                  finally {
+                    $efiPart | Remove-PartitionAccessPath -AccessPath "${efiLetter}:\" -ErrorAction SilentlyContinue
+                  }
+                } elseif (Test-Path "$osDrive\Boot\BCD") {
+                  bcdedit /store "$osDrive\Boot\BCD" /set "{default}" recoveryenabled No | Out-Null
+                  bcdedit /store "$osDrive\Boot\BCD" /set "{default}" bootstatuspolicy IgnoreAllFailures | Out-Null
+                }
+              }
+              finally {
+                Dismount-VHD -Path $diffPath -ErrorAction SilentlyContinue
+              }
+              & $vbox unregistervm $vmName --delete 2>$null
+              & $vbox closemedium disk "$diffPath" 2>$null
+              & $vbox closemedium disk "$goldenPath" 2>$null
+
+              & $vbox createvm --name $vmName --ostype "Windows10_64" --register
+              & $vbox modifyvm $vmName --memory 4096 --cpus 2 --firmware efi --chipset ich9 --ioapic on --apic on --hpet on --paravirtprovider minimal --nested-hw-virt off --rtcuseutc on --nic1 nat --nictype1 82540EM --graphicscontroller vboxvga --vram 64
+              & $vbox storagectl $vmName --name "SATA" --add sata --controller IntelAhci --portcount 2 --bootable on
+
+              & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$goldenPath"
+              & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
+              & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$diffPath"
+
+              & $vbox startvm $vmName --type headless
+
+              $deadline = (Get-Date).AddMinutes(10)
+              while ((Get-Date) -lt $deadline) {
+                Start-Sleep -Seconds 10
+                $info = & $vbox showvminfo $vmName --machinereadable
+                if ($info -match 'VMState="poweroff"') { break }
+              }
+
+              $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
+              if ($finalState -notmatch 'VMState="poweroff"') {
+                & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-$batchId.png" 2>$null
+                & $vbox controlvm $vmName poweroff 2>$null
+                Start-Sleep -Seconds 3
+                & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none 2>$null
+                & $vbox closemedium disk "$diffPath" 2>$null
+                & $vbox unregistervm $vmName --delete 2>$null
+
+                $crashDiag = "No SrtTrail.txt or Minidump found (hung before WinRE)."
+                $diagDisk = Mount-VHD -Path $diffPath -Passthru -ErrorAction SilentlyContinue
+                if ($diagDisk) {
+                  try {
+                    $diagPart = Get-Partition -DiskNumber $diagDisk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+                    if ($diagPart) {
+                      $dDrive = "$($diagPart.DriveLetter):"
+                      $srtPath = "$dDrive\Windows\System32\LogFiles\Srt\SrtTrail.txt"
+                      $dumps = Get-ChildItem "$dDrive\Windows\Minidump\*.dmp" -ErrorAction SilentlyContinue
+                      if (Test-Path $srtPath) { $crashDiag = (Get-Content $srtPath -Raw) }
+                      elseif ($dumps) { $crashDiag = "BSOD Minidump generated: $($dumps.Name -join ', ')" }
+                    }
+                  } finally {
+                    Dismount-VHD -Path $diffPath -ErrorAction SilentlyContinue
+                  }
+                }
+
+                "### Batch Result: ``$batchId`` -> TIMEOUT / BOOT CRASH`n``````text`n$crashDiag`n``````" >> $env:GITHUB_STEP_SUMMARY
+                $anyFailed = $true
+                continue
+              }
+
+              & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
+              & $vbox closemedium disk "$diffPath"
+              & $vbox closemedium disk "$goldenPath"
+              & $vbox unregistervm $vmName --delete
+
+              $disk = Mount-VHD -Path $diffPath -Passthru
+              try {
+                $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+                $resFile = "$($osPart.DriveLetter):\test-result.txt"
+
+                if (-not (Test-Path $resFile)) {
+                  "### Batch Result: ``$batchId`` -> FAIL (No test-result.txt written)" >> $env:GITHUB_STEP_SUMMARY
+                  $anyFailed = $true
+                } else {
+                  $resultText = (Get-Content $resFile -Raw).Trim()
+                  if ($resultText -eq "PASS") {
+                    "### Batch Result: ``$batchId`` -> PASS" >> $env:GITHUB_STEP_SUMMARY
+                    Write-Host "[PASS] Batch '$batchId' passed all smoke tests."
+                  } else {
+                    "### Batch Result: ``$batchId`` -> FAIL`n``````text`n$resultText`n``````" >> $env:GITHUB_STEP_SUMMARY
+                    $anyFailed = $true
+                  }
+                }
+              }
+              finally {
                 Dismount-VHD -Path $diffPath -ErrorAction SilentlyContinue
               }
             }
-
-            "### Batch Result: ``$batchId`` -> TIMEOUT / BOOT CRASH`n``````text`n$crashDiag`n``````" >> $env:GITHUB_STEP_SUMMARY
-            throw "Batch '$batchId' timed out / crashed on boot ($finalState)."
+            catch {
+              "### Batch Result: ``$batchId`` -> ERROR`n``````text`n$_`n``````" >> $env:GITHUB_STEP_SUMMARY
+              $anyFailed = $true
+            }
+            finally {
+              & $vbox unregistervm $vmName --delete 2>$null
+              & $vbox closemedium disk "$diffPath" 2>$null
+              Remove-Item $diffPath -Force -ErrorAction SilentlyContinue
+            }
           }
 
-      - name: Upload Batch Timeout Screenshot on Failure
+          if ($anyFailed) {
+            throw "One or more batches in worker '${{ matrix.worker.id }}' failed. Check Step Summary for details."
+          }
+
+      - name: Upload Batch Timeout Screenshots on Failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: vbox-timeout-${{ matrix.batch }}
-          path: D:\work\vm\timeout-${{ matrix.batch }}.png
+          name: vbox-timeouts-${{ matrix.worker.id }}
+          path: D:\work\vm\timeout-*.png
           if-no-files-found: ignore
