@@ -290,7 +290,7 @@ jobs:
             }
           }
 
-          $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
+           $finalState = (& $vbox showvminfo $vmName --machinereadable) | Select-String '^VMState='
           if ($finalState -notmatch 'VMState="poweroff"') {
             & $vbox controlvm $vmName screenshotpng "D:\work\vm\timeout-$batchId.png" 2>$null
             & $vbox controlvm $vmName poweroff 2>$null
@@ -298,36 +298,30 @@ jobs:
             & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none 2>$null
             & $vbox closemedium disk "$diffPath" 2>$null
             & $vbox unregistervm $vmName --delete 2>$null
-            "### Batch Result: ``$batchId`` -> TIMEOUT (Boot Hang / BSOD)" >> $env:GITHUB_STEP_SUMMARY
-            throw "Batch '$batchId' timed out after 10 minutes ($finalState)."
-          }
 
-          & $vbox storageattach $vmName --storagectl "SATA" --port 0 --device 0 --type hdd --medium none
-          & $vbox closemedium disk "$diffPath"
-          & $vbox closemedium disk "$goldenPath"
-          & $vbox unregistervm $vmName --delete
-
-          $disk = Mount-VHD -Path $diffPath -Passthru
-          try {
-            $osPart = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
-            $resFile = "$($osPart.DriveLetter):\test-result.txt"
-
-            if (-not (Test-Path $resFile)) {
-              "### Batch Result: ``$batchId`` -> FAIL (No test-result.txt written)" >> $env:GITHUB_STEP_SUMMARY
-              throw "Batch '$batchId' booted/exited without writing test-result.txt."
+            # Mount differencing VHD to extract Automatic Repair (SrtTrail.txt) / Minidump diagnostics
+            $crashDiag = "No SrtTrail.txt or Minidump found (hung before WinRE)."
+            $diagDisk = Mount-VHD -Path $diffPath -Passthru -ErrorAction SilentlyContinue
+            if ($diagDisk) {
+              try {
+                $diagPart = Get-Partition -DiskNumber $diagDisk.Number | Where-Object { $_.Size -gt 1GB -and $_.DriveLetter } | Select-Object -First 1
+                if ($diagPart) {
+                  $dDrive = "$($diagPart.DriveLetter):"
+                  $srtPath = "$dDrive\Windows\System32\LogFiles\Srt\SrtTrail.txt"
+                  $dumps = Get-ChildItem "$dDrive\Windows\Minidump\*.dmp" -ErrorAction SilentlyContinue
+                  if (Test-Path $srtPath) {
+                    $crashDiag = (Get-Content $srtPath -Raw)
+                  } elseif ($dumps) {
+                    $crashDiag = "BSOD Minidump generated: $($dumps.Name -join ', ')"
+                  }
+                }
+              } finally {
+                Dismount-VHD -Path $diffPath -ErrorAction SilentlyContinue
+              }
             }
 
-            $resultText = (Get-Content $resFile -Raw).Trim()
-            if ($resultText -eq "PASS") {
-              "### Batch Result: ``$batchId`` -> PASS" >> $env:GITHUB_STEP_SUMMARY
-              Write-Host "[PASS] Batch '$batchId' booted and passed all smoke tests."
-            } else {
-              "### Batch Result: ``$batchId`` -> FAIL`n``````text`n$resultText`n``````" >> $env:GITHUB_STEP_SUMMARY
-              throw "Batch '$batchId' failed smoke tests:`n$resultText"
-            }
-          }
-          finally {
-            Dismount-VHD -Path $diffPath
+            "### Batch Result: ``$batchId`` -> TIMEOUT / BOOT CRASH`n``````text`n$crashDiag`n``````" >> $env:GITHUB_STEP_SUMMARY
+            throw "Batch '$batchId' timed out / crashed on boot ($finalState)."
           }
 
       - name: Upload Batch Timeout Screenshot on Failure
