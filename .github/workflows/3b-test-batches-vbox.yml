@@ -129,7 +129,7 @@ jobs:
           name: test-batch-definitions
           path: D:\work\batches
 
-       - name: Create Differencing Disk & Run Surgical Removal
+      - name: Create Differencing Disk & Run Surgical Removal
         shell: pwsh
         run: |
           $batchId = "${{ matrix.batch }}"
