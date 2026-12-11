@@ -76,11 +76,11 @@
     {
       "id": "rem-biometrics",
       "category": "Hardware",
-      "displayName": "Windows Hello & Biometrics",
+      "displayName": "Windows Hello Face & Biometric Enrollment",
       "locked": false,
       "patterns": [
         "Microsoft-Windows-BioEnrollment-*",
-        "Microsoft-Windows-Hello-*"
+        "Microsoft-Windows-Hello-Face-*"
       ]
     },
     {
@@ -105,7 +105,19 @@
         "Microsoft-Windows-Handwriting-*"
       ]
     },
-        {
+    {
+      "id": "rem-hyperv-rdp",
+      "category": "Virtualization",
+      "displayName": "Hyper-V Guest Integration & Remote Desktop",
+      "locked": false,
+      "patterns": [
+        "Microsoft-Hyper-V-*",
+        "Microsoft-Windows-RemoteDesktop-*",
+        "Microsoft-Windows-TS-*",
+        "Microsoft-Windows-Virtualization-RemoteFX*"
+      ]
+    },
+    {
       "id": "rem-netfx-wcf",
       "category": "Runtime",
       "displayName": ".NET Legacy & WCF Activation Services",
@@ -173,16 +185,6 @@
         "Microsoft-Windows-Narrator*",
         "Microsoft-Windows-Magnifier*",
         "Microsoft-Windows-OSK*"
-      ]
-    },
-    {
-      "id": "rem-hyperv-rdp",
-      "category": "Virtualization",
-      "displayName": "Hyper-V Guest Integration & Remote Desktop",
-      "locked": false,
-      "patterns": [
-        "Microsoft-Hyper-V-*",
-        "Microsoft-Windows-RemoteDesktop-*"
       ]
     }
   ]
