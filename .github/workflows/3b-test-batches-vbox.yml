@@ -186,8 +186,10 @@ jobs:
               $bcdApplied = $true
             }
             Write-Host "Offline BCD recovery suppression applied: $bcdApplied"
-
-
+          }
+          finally {
+            Dismount-VHD -Path $diffPath
+          }
 
       - name: Boot Differencing VHD in VirtualBox & Evaluate Smoke Test
         shell: pwsh
