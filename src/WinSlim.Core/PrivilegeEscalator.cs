@@ -12,6 +12,7 @@ public static class PrivilegeEscalator
     private const uint TOKEN_IMPERSONATE = 0x0004;
     private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
     private const int ERROR_NOT_ALL_ASSIGNED = 1300;
+    private const int ERROR_NO_TOKEN = 1008;
 
     private const uint SC_MANAGER_CONNECT = 0x0001;
     private const uint SERVICE_QUERY_STATUS = 0x0004;
@@ -26,6 +27,17 @@ public static class PrivilegeEscalator
     [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenThreadToken(
+        IntPtr threadHandle,
+        uint desiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool openAsSelf,
+        out IntPtr tokenHandle);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentThread();
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -138,8 +150,16 @@ public static class PrivilegeEscalator
 
     public static bool EnablePrivilege(string privilege)
     {
-        if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out IntPtr hToken))
-            return false;
+        IntPtr hToken = IntPtr.Zero;
+
+        if (!OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, true, out hToken))
+        {
+            if (Marshal.GetLastWin32Error() != ERROR_NO_TOKEN)
+                return false;
+
+            if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out hToken))
+                return false;
+        }
 
         try
         {
@@ -267,6 +287,8 @@ public static class PrivilegeEscalator
             hTiToken = DuplicateProcessImpersonationToken(tiPid);
             if (!ImpersonateLoggedOnUser(hTiToken))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "ImpersonateLoggedOnUser(TrustedInstaller) failed.");
+
+            EnableHiveAndOwnershipPrivileges();
 
             return new ImpersonationScope(hTiToken);
         }
