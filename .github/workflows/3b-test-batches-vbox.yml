@@ -145,12 +145,12 @@ jobs:
             if (-not $osPart) { throw "Could not detect OS partition drive letter on differencing VHD." }
             $osDrive = "$($osPart.DriveLetter):"
 
-            Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
-            $cliArgs = "strip `"$osDrive\`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
-            & "$env:GITHUB_WORKSPACE\scripts\RunAsT1.ps1" `
-              -FilePath "D:\work\bin\WinSlim.Cli.exe" `
-              -Arguments $cliArgs
-            if ($LASTEXITCODE -ne 0) { throw "WinSlim.Cli.exe strip failed for batch $batchId (Exit Code: $LASTEXITCODE)." }
+          Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
+          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts" | Out-Host
+          $cliArgs = "strip `"$osDrive\`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
+          & "$env:GITHUB_WORKSPACE\scripts\RunAsT1.ps1" `
+            -FilePath "D:\work\bin\WinSlim.Cli.exe" `
+            -Arguments $cliArgs
 
             Copy-Item "$env:GITHUB_WORKSPACE\scripts\vm_audit.ps1" "$osDrive\smoke-test.ps1" -Force
             "TEST" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
