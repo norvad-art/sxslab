@@ -9,9 +9,9 @@ public sealed class RemovalBatchConfig
 {
     public string BatchId { get; set; } = string.Empty;
     public string? RuleId { get; set; }
-    public List<string> RuleIds { get; set; } = [];
-    public List<string> Packages { get; set; } = [];
-    public List<string> PackageNames { get; set; } = [];
+    public List<string>? RuleIds { get; set; } = [];
+    public List<JsonElement>? Packages { get; set; } = [];
+    public List<string>? PackageNames { get; set; } = [];
 }
 
 public static class SurgicalRemover
@@ -32,10 +32,24 @@ public static class SurgicalRemover
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
         ) ?? throw new InvalidOperationException("Failed to deserialize batch configuration JSON.");
 
+        batch.RuleIds ??= [];
+        batch.PackageNames ??= [];
+
         if (!string.IsNullOrWhiteSpace(batch.RuleId) && !batch.RuleIds.Contains(batch.RuleId, StringComparer.OrdinalIgnoreCase))
             batch.RuleIds.Add(batch.RuleId);
-        if (batch.Packages.Count > 0)
-            batch.PackageNames.AddRange(batch.Packages);
+
+        if (batch.Packages is { Count: > 0 })
+        {
+            foreach (var item in batch.Packages)
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is string s && !string.IsNullOrWhiteSpace(s))
+                    batch.PackageNames.Add(s);
+                else if (item.ValueKind == JsonValueKind.Object &&
+                         (item.TryGetProperty("packageName", out var p) || item.TryGetProperty("name", out p)) &&
+                         p.GetString() is string objName && !string.IsNullOrWhiteSpace(objName))
+                    batch.PackageNames.Add(objName);
+            }
+        }
 
         Console.WriteLine($"[INFO] Starting surgical removal for batch '{batch.BatchId}' on: {mountDir}");
 
