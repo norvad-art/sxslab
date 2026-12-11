@@ -147,7 +147,7 @@ jobs:
 
             Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
             $cliArgs = "strip `"$osDrive\`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
-            & "$env:GITHUB_WORKSPACE\scripts\Invoke-AsTrustedInstaller.ps1" `
+            & "$env:GITHUB_WORKSPACE\scripts\RunAsT1.ps1" `
               -FilePath "D:\work\bin\WinSlim.Cli.exe" `
               -Arguments $cliArgs
             if ($LASTEXITCODE -ne 0) { throw "WinSlim.Cli.exe strip failed for batch $batchId (Exit Code: $LASTEXITCODE)." }
