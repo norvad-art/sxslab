@@ -8,7 +8,9 @@ namespace WinSlim.Core;
 public sealed class RemovalBatchConfig
 {
     public string BatchId { get; set; } = string.Empty;
+    public string? RuleId { get; set; }
     public List<string> RuleIds { get; set; } = [];
+    public List<string> Packages { get; set; } = [];
     public List<string> PackageNames { get; set; } = [];
 }
 
@@ -30,7 +32,13 @@ public static class SurgicalRemover
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true }
         ) ?? throw new InvalidOperationException("Failed to deserialize batch configuration JSON.");
 
+        if (!string.IsNullOrWhiteSpace(batch.RuleId) && !batch.RuleIds.Contains(batch.RuleId, StringComparer.OrdinalIgnoreCase))
+            batch.RuleIds.Add(batch.RuleId);
+        if (batch.Packages.Count > 0)
+            batch.PackageNames.AddRange(batch.Packages);
+
         Console.WriteLine($"[INFO] Starting surgical removal for batch '{batch.BatchId}' on: {mountDir}");
+
 
         using var conn = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly");
         conn.Open();
@@ -168,7 +176,11 @@ public static class SurgicalRemover
         }
 
         var queue = new Queue<string>();
-        foreach (string rId in ruleIds)
+        var allRuleIds = new List<string>(ruleIds);
+        if (!string.IsNullOrWhiteSpace(singleRuleId) && !allRuleIds.Contains(singleRuleId, StringComparer.OrdinalIgnoreCase))
+            allRuleIds.Add(singleRuleId);
+
+        foreach (string rId in allRuleIds)
         {
             if (byRule.TryGetValue(rId, out var matches))
             {
@@ -176,7 +188,7 @@ public static class SurgicalRemover
                     queue.Enqueue(name);
             }
         }
-        foreach (string name in packageNames)
+        foreach (string name in packageNames.Concat(packages))
         {
             queue.Enqueue(name);
         }
