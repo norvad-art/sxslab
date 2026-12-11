@@ -23,7 +23,100 @@ public static class PrivilegeEscalator
     private const int SecurityImpersonation = 2;
     private const int TokenImpersonation = 2;
 
-    // ... [Keep existing P/Invoke declarations and structs] ...
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LookupPrivilegeValue(string? lpSystemName, string lpName, out LUID lpLuid);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AdjustTokenPrivileges(
+        IntPtr tokenHandle,
+        [MarshalAs(UnmanagedType.Bool)] bool disableAllPrivileges,
+        ref TOKEN_PRIVILEGES newState,
+        int bufferLength,
+        IntPtr previousState,
+        IntPtr returnLength);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenSCManager(string? lpMachineName, string? lpDatabaseName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr OpenService(IntPtr hSCManager, string lpServiceName, uint dwDesiredAccess);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool StartService(IntPtr hService, int dwNumServiceArgs, IntPtr lpServiceArgVectors);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatusEx(
+        IntPtr hService,
+        uint infoLevel,
+        out SERVICE_STATUS_PROCESS lpBuffer,
+        int cbBufSize,
+        out int pcbBytesNeeded);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, int dwProcessId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DuplicateTokenEx(
+        IntPtr hExistingToken,
+        uint dwDesiredAccess,
+        IntPtr lpTokenAttributes,
+        int impersonationLevel,
+        int tokenType,
+        out IntPtr phNewToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ImpersonateLoggedOnUser(IntPtr hToken);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RevertToSelf();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr hObject);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LUID
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct TOKEN_PRIVILEGES
+    {
+        public int PrivilegeCount;
+        public LUID Luid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_STATUS_PROCESS
+    {
+        public uint dwServiceType;
+        public uint dwCurrentState;
+        public uint dwControlsAccepted;
+        public uint dwWin32ExitCode;
+        public uint dwServiceSpecificExitCode;
+        public uint dwCheckPoint;
+        public uint dwWaitHint;
+        public int dwProcessId;
+        public uint dwServiceFlags;
+    }
 
     public static void EnableHiveAndOwnershipPrivileges()
     {
@@ -43,6 +136,35 @@ public static class PrivilegeEscalator
         }
     }
 
+    public static bool EnablePrivilege(string privilege)
+    {
+        if (!OpenProcessToken(Process.GetCurrentProcess().Handle, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out IntPtr hToken))
+            return false;
+
+        try
+        {
+            if (!LookupPrivilegeValue(null, privilege, out LUID luid))
+                return false;
+
+            var tp = new TOKEN_PRIVILEGES
+            {
+                PrivilegeCount = 1,
+                Luid = luid,
+                Attributes = SE_PRIVILEGE_ENABLED
+            };
+
+            if (!AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero))
+                return false;
+
+            return Marshal.GetLastWin32Error() != ERROR_NOT_ALL_ASSIGNED;
+        }
+        finally
+        {
+            if (hToken != IntPtr.Zero)
+                CloseHandle(hToken);
+        }
+    }
+
     private static IntPtr DuplicateProcessImpersonationToken(int pid)
     {
         IntPtr hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
@@ -52,7 +174,6 @@ public static class PrivilegeEscalator
         IntPtr hProcToken = IntPtr.Zero;
         try
         {
-            // Only request TOKEN_DUPLICATE | TOKEN_QUERY on the primary token
             if (!OpenProcessToken(hProcess, TOKEN_DUPLICATE | TOKEN_QUERY, out hProcToken))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), $"OpenProcessToken(PID {pid}) failed.");
 
@@ -76,11 +197,48 @@ public static class PrivilegeEscalator
         }
     }
 
+    private static int EnsureServiceRunningAndGetPid(IntPtr hService)
+    {
+        int bytesNeeded;
+        if (!QueryServiceStatusEx(hService, SC_STATUS_PROCESS_INFO, out SERVICE_STATUS_PROCESS status, Marshal.SizeOf<SERVICE_STATUS_PROCESS>(), out bytesNeeded))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "QueryServiceStatusEx(TrustedInstaller) failed.");
+
+        if (status.dwCurrentState != SERVICE_RUNNING)
+        {
+            if (!StartService(hService, 0, IntPtr.Zero))
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err != 1056)
+                    throw new Win32Exception(err, "StartService(TrustedInstaller) failed.");
+            }
+
+            var deadline = DateTime.UtcNow.AddSeconds(15);
+            while (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(200);
+                if (!QueryServiceStatusEx(hService, SC_STATUS_PROCESS_INFO, out status, Marshal.SizeOf<SERVICE_STATUS_PROCESS>(), out bytesNeeded))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "QueryServiceStatusEx polling failed.");
+
+                if (status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId > 0)
+                    return status.dwProcessId;
+            }
+
+            throw new TimeoutException("Timed out waiting for TrustedInstaller service to start.");
+        }
+
+        if (status.dwProcessId <= 0)
+            throw new InvalidOperationException("TrustedInstaller is running but returned an invalid PID.");
+
+        return status.dwProcessId;
+    }
+
     public static IDisposable ImpersonateTrustedInstaller()
     {
+        if (!EnablePrivilege("SeDebugPrivilege"))
+            throw new InvalidOperationException("Failed to enable SeDebugPrivilege. Ensure WinSlim.Cli is running as an elevated Administrator.");
+
         EnableHiveAndOwnershipPrivileges();
 
-        // Step 1: Escalate current thread to NT AUTHORITY\SYSTEM via winlogon.exe
         Process[] winlogonProcs = Process.GetProcessesByName("winlogon");
         if (winlogonProcs.Length == 0)
             throw new InvalidOperationException("Could not find winlogon.exe to acquire SYSTEM token.");
@@ -96,7 +254,6 @@ public static class PrivilegeEscalator
             if (!ImpersonateLoggedOnUser(hSystemToken))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "ImpersonateLoggedOnUser(SYSTEM) failed.");
 
-            // Step 2: Now running as SYSTEM, start TrustedInstaller and steal its token
             hScm = OpenSCManager(null, null, SC_MANAGER_CONNECT);
             if (hScm == IntPtr.Zero)
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenSCManager failed.");
@@ -128,5 +285,18 @@ public static class PrivilegeEscalator
         }
     }
 
-    // ... [Keep EnsureServiceRunningAndGetPid and ImpersonationScope] ...
+    private sealed class ImpersonationScope(IntPtr hToken) : IDisposable
+    {
+        private IntPtr _hToken = hToken;
+
+        public void Dispose()
+        {
+            if (_hToken != IntPtr.Zero)
+            {
+                RevertToSelf();
+                CloseHandle(_hToken);
+                _hToken = IntPtr.Zero;
+            }
+        }
+    }
 }
