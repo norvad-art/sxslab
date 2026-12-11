@@ -145,12 +145,40 @@ jobs:
             if (-not $osPart) { throw "Could not detect OS partition drive letter on differencing VHD." }
             $osDrive = "$($osPart.DriveLetter):"
 
-          Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
-          Get-ChildItem "$env:GITHUB_WORKSPACE\scripts" | Out-Host
-          $cliArgs = "strip `"$osDrive\`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
-          & "$env:GITHUB_WORKSPACE\scripts\RunAsTI.ps1" `
-            -FilePath "D:\work\bin\WinSlim.Cli.exe" `
-            -Arguments $cliArgs
+            Write-Host "Running surgical strip for batch '$batchId' on $osDrive..."
+            Add-MpPreference -ExclusionPath "$osDrive\" -ErrorAction SilentlyContinue
+
+            $cliExe = "D:\work\bin\WinSlim.Cli.exe"
+            $cliArgs = "strip `"$osDrive\`" `"D:\work\db\compiled-19044.db`" `"$batchJson`""
+            $logFile = "D:\work\strip-$batchId.log"
+            $taskName = "WinSlimStrip-$batchId"
+
+            $cmdArgs = "/c `"`"$cliExe`" $cliArgs > `"$logFile`" 2>&1`""
+            $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $cmdArgs
+            $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+            Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Force | Out-Null
+
+            try {
+              $startTime = (Get-Date).AddSeconds(-1)
+              Start-ScheduledTask -TaskName $taskName
+
+              do {
+                Start-Sleep -Seconds 2
+                $task = Get-ScheduledTask -TaskName $taskName
+                $info = Get-ScheduledTaskInfo -TaskName $taskName
+              } while ($task.State -in @('Running', 'Queued') -or $info.LastRunTime -lt $startTime)
+
+              if (Test-Path $logFile) {
+                Get-Content $logFile | Out-Host
+              }
+
+              if ($info.LastTaskResult -ne 0) {
+                throw "WinSlim.Cli.exe failed with exit code $($info.LastTaskResult)"
+              }
+            }
+            finally {
+              Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            }
 
             Copy-Item "$env:GITHUB_WORKSPACE\scripts\vm_audit.ps1" "$osDrive\smoke-test.ps1" -Force
             "TEST" | Set-Content -Path "$osDrive\run-smoke-test.flag" -Encoding ASCII -Force
@@ -190,7 +218,6 @@ jobs:
           finally {
             Dismount-VHD -Path $diffPath
           }
-
 
       - name: Boot Differencing VHD in VirtualBox & Evaluate Smoke Test
         shell: pwsh
