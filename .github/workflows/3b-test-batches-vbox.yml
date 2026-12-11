@@ -51,7 +51,23 @@ jobs:
           $onlyUnclassified = "${{ github.event.inputs.only_unclassified }}" -eq "true"
           $chunkSize = 25
 
+          $neverRemove = @(
+            "*WindowsFoundation*",
+            "*UserExperience-Desktop*",
+            "*Client-Desktop-Required*",
+            "*CoreSystem*",
+            "*ServicingStack*",
+            "*EditionPack*",
+            "*EditionSpecific*",
+            "*WinBio*",
+            "*CloudExperienceHost*"
+          )
+
           $groups = $catalog | Where-Object {
+            $pkg = $_.packageName
+            $isProtected = ($neverRemove | Where-Object { $pkg -like $_ }).Count -gt 0
+            if ($isProtected) { return $false }
+
             if ($onlyUnclassified) {
               $_.ruleId -eq "unclassified"
             } else {
